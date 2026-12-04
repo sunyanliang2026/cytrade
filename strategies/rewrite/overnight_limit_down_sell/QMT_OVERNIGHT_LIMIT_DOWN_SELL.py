@@ -13,6 +13,7 @@ ACCOUNT_ID = "32011276"
 ACCOUNT_TYPE = "stock"
 STRATEGY_NAME = "overnight_limit_down_sell_native"
 OPERATION_SELL = 24
+OPERATION_BUY = 23
 ORDER_TYPE_LIMIT = 1101
 PRICE_TYPE_LIMIT = 11
 QUICK_TRADE = 2
@@ -30,7 +31,7 @@ TERMINAL_ORDER_STATUSES = (
 class _PriceNotReady(ValueError):
     pass
 
-# Example only: replace the date, codes, and amounts before enabling a daily plan.
+# Example only: replace the date, codes, and share quantities before enabling a daily plan.
 PLAN_TRADE_DATE = ""
 ORDER_PLAN = ()
 # Update the active values below before compiling the model for a trading day.
@@ -154,15 +155,20 @@ def _normalize_code(value):
     return digits + "." + market
 
 
-def _parse_amount(value, row_no):
+def _parse_share_quantity(value, row_no):
     text = str(value or "").strip().replace(",", "")
     try:
-        amount = decimal.Decimal(text)
+        quantity = decimal.Decimal(text)
     except (decimal.InvalidOperation, ValueError):
-        raise ValueError("row %s invalid amount" % row_no)
-    if not amount.is_finite() or amount <= 0:
-        raise ValueError("row %s amount must be positive" % row_no)
-    return amount
+        raise ValueError("row %s invalid share quantity" % row_no)
+    if not quantity.is_finite() or quantity <= 0:
+        raise ValueError("row %s share quantity must be positive" % row_no)
+    if quantity != quantity.to_integral_value():
+        raise ValueError("row %s share quantity must be an integer" % row_no)
+    quantity = int(quantity)
+    if quantity % 100 != 0:
+        raise ValueError("row %s share quantity must be a multiple of 100" % row_no)
+    return quantity
 
 
 def _parse_order_plan(trade_day):
@@ -181,19 +187,19 @@ def _parse_order_plan(trade_day):
     for row_no, entry in enumerate(ORDER_PLAN, 1):
         if isinstance(entry, dict):
             raw_code = entry.get("stock_code")
-            raw_amount = entry.get("amount")
+            raw_quantity = entry.get("quantity")
         elif isinstance(entry, (list, tuple)) and len(entry) == 2:
-            raw_code, raw_amount = entry
+            raw_code, raw_quantity = entry
         else:
-            raise ValueError("plan row %s must contain stock_code and amount" % row_no)
+            raise ValueError("plan row %s must contain stock_code and quantity" % row_no)
         code = _normalize_code(raw_code)
         if not code:
             raise ValueError("row %s invalid stock_code" % row_no)
-        amount = _parse_amount(raw_amount, row_no)
+        quantity = _parse_share_quantity(raw_quantity, row_no)
         rows.append({
             "row_no": row_no,
             "stock_code": code,
-            "amount": amount,
+            "quantity": quantity,
         })
         if len(rows) > MAX_ORDERS:
             raise ValueError("ORDER_PLAN exceeds MAX_ORDERS=%s" % MAX_ORDERS)
@@ -500,14 +506,6 @@ def _resolve_limit_down_price(C, detail, trade_day, stock_code):
     return _resolve_limit_price(C, detail, trade_day, stock_code, down=True)
 
 
-def _quantity_for(amount, price):
-    amount_value = decimal.Decimal(str(amount))
-    price_value = decimal.Decimal(str(price))
-    shares = (amount_value / price_value / decimal.Decimal("100"))
-    lots = int(shares.to_integral_value(rounding=decimal.ROUND_FLOOR))
-    return lots * 100
-
-
 def _query_order_records():
     """Query native QMT orders before allowing a live run to submit."""
     getter = globals().get("get_trade_detail_data")
@@ -573,8 +571,8 @@ def _check_startup_order_records(records):
 def _format_plan():
     total = sum(item["estimated_amount"] for item in _SESSION["plans"])
     sentinel_total = sum(item["estimated_amount"] for item in _SESSION["sentinels"])
-    _log("PREFLIGHT_OK day=%s main_sell_rows=%s main_estimate=%.2f "
-         "sentinel_stocks=%s sentinel_estimate=%.2f live=%s" % (
+    _log("PREFLIGHT_OK day=%s main_sell_rows=%s main_sell_estimate=%.2f "
+         "sentinel_buy_stocks=%s sentinel_buy_estimate=%.2f live=%s" % (
         _SESSION["trade_day"], len(_SESSION["plans"]), total,
         len(_SESSION["sentinels"]), sentinel_total, ENABLE_LIVE_ORDERS
     ))
@@ -632,16 +630,12 @@ def _preflight_step(C, now=None):
             price = _SESSION["price_cache"][code]
             metadata = _SESSION["price_meta"][code]
             name = metadata["instrument_name"]
-            quantity = _quantity_for(order["amount"], price)
-            if quantity < 100:
-                raise ValueError("target sell value is below one board lot for %s" % code)
-            amount = float(order["amount"])
+            quantity = order["quantity"]
             estimate = round(price * quantity, 2)
             prepared.append({
                 "row_no": order["row_no"],
                 "stock_code": code,
                 "instrument_name": name,
-                "amount": amount,
                 "limit_down_price": price,
                 "price_source": metadata["source"],
                 "reference_day": metadata["reference_day"],
@@ -697,10 +691,10 @@ def _preflight_step(C, now=None):
             plan["price_source"], plan["reference_day"],
             plan["previous_close"], plan["limit_rate"], plan["limit_down_price"]
         ))
-        _log("SELL_PLAN row=%s code=%s name=%s target_value=%.2f limit_down=%.3f "
-             "qty=%s estimate=%.2f" % (
-            plan["row_no"], plan["stock_code"], plan["instrument_name"], plan["amount"],
-            plan["limit_down_price"], plan["quantity"], plan["estimated_amount"]
+        _log("SELL_PLAN row=%s code=%s name=%s qty=%s limit_down=%.3f "
+             "estimate=%.2f" % (
+            plan["row_no"], plan["stock_code"], plan["instrument_name"],
+            plan["quantity"], plan["limit_down_price"], plan["estimated_amount"]
         ))
     _SESSION["preflight_cursor"] = end
 
@@ -750,7 +744,7 @@ def _prepare_sentinel(C, order, detail, limit_down, main_metadata):
         "status": "planned", "attempt_history": [],
     })
     _SESSION.setdefault("instrument_names", {})[code] = name
-    _log("SENTINEL_PLAN code=%s name=%s side=SELL price=%.3f qty=100 source=%s" % (
+    _log("SENTINEL_PLAN code=%s name=%s side=BUY price=%.3f qty=100 source=%s" % (
         code, name, price, metadata["source"]
     ))
 
@@ -764,6 +758,7 @@ def _prepare_initial_attempts(C):
         if not ENABLE_LIVE_ORDERS:
             continue
         sentinel = plan.get("is_sentinel")
+        operation = OPERATION_BUY if sentinel else OPERATION_SELL
         price = plan["limit_up_price"] if sentinel else plan["limit_down_price"]
         attempt_no = plan["attempts"] + 1
         row_token = "S%s" % plan["row_no"] if sentinel else plan["row_no"]
@@ -782,7 +777,7 @@ def _prepare_initial_attempts(C):
         plan["prepared_attempt"] = attempt
         plan["prepared_sender"] = sender
         plan["prepared_args"] = (
-            OPERATION_SELL, ORDER_TYPE_LIMIT, ACCOUNT_ID, plan["stock_code"], PRICE_TYPE_LIMIT,
+            operation, ORDER_TYPE_LIMIT, ACCOUNT_ID, plan["stock_code"], PRICE_TYPE_LIMIT,
             price, plan["quantity"], STRATEGY_NAME,
             QUICK_TRADE, token, C
         )
@@ -824,8 +819,9 @@ def _is_preopen_rejection(message):
 
 def _submit_plan(C, plan, deferred_logs=None):
     sentinel = plan.get("is_sentinel")
+    operation = OPERATION_BUY if sentinel else OPERATION_SELL
     price = plan["limit_up_price"] if sentinel else plan["limit_down_price"]
-    label = "SENTINEL_SELL" if sentinel else "MAIN_SELL"
+    label = "SENTINEL_BUY" if sentinel else "MAIN_SELL"
     attempt = plan.pop("prepared_attempt", None)
     prepared_args = plan.pop("prepared_args", None)
     sender = plan.pop("prepared_sender", None)
@@ -861,6 +857,11 @@ def _submit_plan(C, plan, deferred_logs=None):
     if not callable(sender):
         plan["status"] = "unknown"
         attempt["status"] = "unknown"
+        if sentinel:
+            _log("SENTINEL_BUY_SEND_UNKNOWN code=%s name=%s reason=passorder_unavailable" % (
+                plan["stock_code"], plan["instrument_name"]
+            ))
+            return False
         _SESSION["phase"] = "PARTIAL_STOP"
         _log("MAIN_SELL_SEND_UNKNOWN code=%s name=%s reason=passorder_unavailable; "
              "remaining rows halted" % (
@@ -870,7 +871,7 @@ def _submit_plan(C, plan, deferred_logs=None):
     try:
         if prepared_args is None:
             prepared_args = (
-                OPERATION_SELL, ORDER_TYPE_LIMIT, ACCOUNT_ID, plan["stock_code"], PRICE_TYPE_LIMIT,
+                operation, ORDER_TYPE_LIMIT, ACCOUNT_ID, plan["stock_code"], PRICE_TYPE_LIMIT,
                 price, plan["quantity"], STRATEGY_NAME,
                 QUICK_TRADE, token, C
             )
@@ -880,7 +881,7 @@ def _submit_plan(C, plan, deferred_logs=None):
         plan["status"] = "unknown"
         attempt["status"] = "unknown"
         if sentinel:
-            _log("SENTINEL_SELL_SEND_UNKNOWN code=%s name=%s token=%s error=%r" % (
+            _log("SENTINEL_BUY_SEND_UNKNOWN code=%s name=%s token=%s error=%r" % (
                 plan["stock_code"], plan["instrument_name"], token, exc
             ))
             return False
@@ -895,7 +896,7 @@ def _submit_plan(C, plan, deferred_logs=None):
         plan["status"] = "unknown"
         attempt["status"] = "unknown"
         if sentinel:
-            _log("SENTINEL_SELL_SEND_UNKNOWN code=%s name=%s token=%s return=%r" % (
+            _log("SENTINEL_BUY_SEND_UNKNOWN code=%s name=%s token=%s return=%r" % (
                 plan["stock_code"], plan["instrument_name"], token, result
             ))
             return False
@@ -981,7 +982,7 @@ def _dispatch_step(C, now):
                 _submit_plan(C, sentinel, deferred_logs)
             else:
                 sentinel["status"] = "dry_run"
-                _log("SENTINEL_SELL_DRY_RUN code=%s name=%s price=%.3f qty=%s" % (
+                _log("SENTINEL_BUY_DRY_RUN code=%s name=%s price=%.3f qty=%s" % (
                     sentinel["stock_code"], sentinel["instrument_name"],
                     sentinel["limit_up_price"], sentinel["quantity"]
                 ))
@@ -1208,9 +1209,13 @@ def _find_callback_plan(info, is_deal=False):
         candidate for candidate in _SESSION["sentinels"]
         if candidate["stock_code"] == code and candidate["attempts"] > 0
     ]
-    if is_deal and any(
-            price >= candidate["limit_up_price"] - 0.0001 for candidate in sentinels):
-        # A main sell can also execute at the sentinel price. Require order identity.
+    main_orders = [
+        candidate for candidate in _SESSION["plans"]
+        if candidate["stock_code"] == code and candidate["attempts"] > 0
+    ]
+    if is_deal and sentinels and main_orders:
+        # Buy-sentinel and sell-main deals can overlap in execution price.
+        # Require the order token or ID rather than risk cross-associating a fill.
         return None, token, order_id, False
     candidates = []
     for candidate in _SESSION["plans"] + sentinels:
@@ -1320,7 +1325,7 @@ def order_callback(ContextInfo, orderInfo):
         else:
             plan["status"] = "partial_filled" if plan["traded_volume"] else "callback_received"
         attempt["status"] = plan["status"]
-        _log("SENTINEL_SELL_ORDER_CALLBACK code=%s name=%s id=%s status=%s traded=%s message=%s" % (
+        _log("SENTINEL_BUY_ORDER_CALLBACK code=%s name=%s id=%s status=%s traded=%s message=%s" % (
             plan["stock_code"], plan["instrument_name"], order_id, status,
             plan["traded_volume"], message
         ))
@@ -1374,7 +1379,7 @@ def order_callback(ContextInfo, orderInfo):
                 attempt["status"] = (
                     "terminal" if _is_terminal_order_status(status) else "active"
                 )
-        action = "SENTINEL_SELL" if plan.get("is_sentinel") else "MAIN_SELL"
+        action = "SENTINEL_BUY" if plan.get("is_sentinel") else "MAIN_SELL"
         _log("%s_ORDER_CALLBACK row=%s code=%s name=%s id=%s status=%s traded=%s message=%s" % (
             action, plan["row_no"], plan["stock_code"], plan["instrument_name"],
             order_id, status, plan["traded_volume"], message
@@ -1426,7 +1431,7 @@ def deal_callback(ContextInfo, dealInfo):
             if attempt is not None:
                 attempt["order_id"] = order_id
                 _SESSION["order_id_to_attempt"][order_id] = attempt
-        _log("SENTINEL_SELL_DEAL_CALLBACK code=%s name=%s id=%s qty=%s verified=%s" % (
+        _log("SENTINEL_BUY_DEAL_CALLBACK code=%s name=%s id=%s qty=%s verified=%s" % (
             plan["stock_code"], plan["instrument_name"], order_id, volume,
             bool(deal_id and volume)
         ))
@@ -1470,7 +1475,7 @@ def deal_callback(ContextInfo, dealInfo):
         _SESSION["order_id_to_plan"][order_id] = plan
         if attempt is not None:
             _SESSION["order_id_to_attempt"][order_id] = attempt
-    action = "SENTINEL_SELL" if plan.get("is_sentinel") else "MAIN_SELL"
+    action = "SENTINEL_BUY" if plan.get("is_sentinel") else "MAIN_SELL"
     _log("%s_DEAL_CALLBACK row=%s code=%s name=%s id=%s qty=%s" % (
         action, plan["row_no"], plan["stock_code"], plan["instrument_name"],
         order_id, deal_volume
