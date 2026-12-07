@@ -51,6 +51,7 @@ LARGE_ORDER_MIN_AMOUNT = 5000000.0
 RESEAL_MIN_SEAL_SECONDS = 10.0
 RESEAL_MIN_PEAK_AMOUNT = 100000000.0
 RESEAL_BREAK_SECONDS = 3.0
+FIRST_SEAL_TRIGGER_WINDOW_SECONDS = 4.0
 QUEUE_FOLLOW_VERIFY_ORDER_MIN_AMOUNT = 1000000.0
 QUEUE_FOLLOW_VERIFY_MIN_TOTAL_AMOUNT = 10000000.0
 QUEUE_FOLLOW_VERIFY_CANCEL_REASON = "queue_amount_below_threshold"
@@ -1011,6 +1012,10 @@ def _new_instance(code, amount):
         "open_price": None, "day_low": None,
         "last_event_time": "", "last_l2quote": {}, "auction_checked": False,
         "seal_started": None, "seal_peak": 0.0,
+        "first_seal_window_start_seconds": None,
+        "first_seal_window_source": "",
+        "first_seal_window_passed": False,
+        "first_seal_window_triggered": False,
         "break_started": None, "reseal_ready": False,
         "retry_reseal_unqualified": False,
         "rearm_quote_cutoff": None, "reseal_break_event": None,
@@ -1192,6 +1197,59 @@ def _opening_low_filter_met(inst):
     opening = _safe_float(inst.get("open_price"))
     day_low = _safe_float(inst.get("day_low"))
     return bool(opening and day_low is not None and day_low < opening * 0.985)
+
+
+def _first_seal_window_update(inst, event_raw, source, sealed_signal=False):
+    """Track fresh limit-up evidence and close the initial trigger path after four seconds."""
+    state = inst.get("state")
+    if state not in (STATE_READY, STATE_WAIT_REOPEN):
+        return False
+    if inst.get("first_seal_window_triggered"):
+        return False
+
+    event_seconds = _event_seconds(event_raw)
+    if event_seconds is None:
+        return False
+
+    start_seconds = inst.get("first_seal_window_start_seconds")
+    if start_seconds is None:
+        if state != STATE_READY or not sealed_signal:
+            return False
+        start_seconds = event_seconds
+        inst["first_seal_window_start_seconds"] = start_seconds
+        inst["first_seal_window_source"] = source
+        _log("[FIRST_SEAL_WINDOW_START] stock=%s source=%s event_time=%s "
+             "deadline_event_seconds=%.3f" % (
+                 _stock_label(inst["code"], inst), source,
+                 _format_event_timestamp(event_raw) or str(event_raw or ""),
+                 start_seconds + FIRST_SEAL_TRIGGER_WINDOW_SECONDS))
+    elif (sealed_signal and not inst.get("first_seal_window_passed") and
+          event_seconds < start_seconds):
+        start_seconds = event_seconds
+        inst["first_seal_window_start_seconds"] = start_seconds
+        inst["first_seal_window_source"] = source
+        _log("[FIRST_SEAL_WINDOW_ANCHOR_UPDATE] stock=%s source=%s event_time=%s "
+             "deadline_event_seconds=%.3f" % (
+                 _stock_label(inst["code"], inst), source,
+                 _format_event_timestamp(event_raw) or str(event_raw or ""),
+                 start_seconds + FIRST_SEAL_TRIGGER_WINDOW_SECONDS))
+
+    deadline_seconds = start_seconds + FIRST_SEAL_TRIGGER_WINDOW_SECONDS
+    if event_seconds > deadline_seconds:
+        if not inst.get("first_seal_window_passed"):
+            inst["first_seal_window_passed"] = True
+            _log("[FIRST_SEAL_WINDOW_PASSED] stock=%s source=%s event_time=%s "
+                 "deadline_event_seconds=%.3f action=wait_reopen "
+                 "in_window_l2order_callbacks_still_eligible=true" % (
+                     _stock_label(inst["code"], inst), source,
+                     _format_event_timestamp(event_raw) or str(event_raw or ""),
+                     deadline_seconds))
+            if inst.get("state") == STATE_READY:
+                _set_state(
+                    inst, STATE_WAIT_REOPEN,
+                    "first-seal 4s event-time window passed; wait for reopen/reseal")
+        return False
+    return True
 
 
 def _limit_price(inst, quote=None):
@@ -2779,6 +2837,9 @@ def _handle_quote(code, period, payload):
             return
         raw_bid_vol = _field(data, "bidVol", "bidVolume", "bid1_volume", "bidVolume1")
         bid_at_limit = _seal_book_status(bid, limit_up, raw_bid_vol)
+        if inst["state"] in (STATE_READY, STATE_WAIT_REOPEN):
+            _first_seal_window_update(
+                inst, event_raw, "l2quote", sealed_signal=bid_at_limit is True)
         if bid_at_limit is None:
             return
         previous_bid_at_limit = inst.get("last_l2quote", {}).get("bid_at_limit")
@@ -2950,6 +3011,8 @@ def _handle_l2order(code, payload, subscription_generation=None):
         if (_SESSION_STRATEGY_STOPPED or not inst or
             inst.get("subscriptions_stopped") or inst["state"] == STATE_SKIPPED):
             return
+        if inst["state"] in (STATE_READY, STATE_WAIT_REOPEN):
+            _first_seal_window_update(inst, event_raw, "l2order")
         requested_at = inst.get("l2order_requested_at")
         if requested_at is not None and inst.get("l2order_first_callback_at") is None:
             inst["l2order_first_callback_at"] = received_at
@@ -2998,11 +3061,18 @@ def _handle_l2order(code, payload, subscription_generation=None):
         if inst.get("submission_pending") or inst.get("validation_passed") or inst.get("cancel_due"):
             return
 
+        first_seal_window_allowed = False
+        if inst["state"] in (STATE_READY, STATE_WAIT_REOPEN):
+            first_seal_window_allowed = _first_seal_window_update(
+                inst, event_raw, "l2order", sealed_signal=True)
+
         trigger_reason = None
-        if (inst["state"] == STATE_READY
+        first_seal_trigger = False
+        if (first_seal_window_allowed
                 and _is_large_order_trigger(volume, amount)
                 and _opening_low_filter_met(inst)):
             trigger_reason = "首封大单"
+            first_seal_trigger = True
         elif (
             inst["state"] == STATE_WAIT_RESEAL
             and inst.get("reseal_ready")
@@ -3018,6 +3088,8 @@ def _handle_l2order(code, payload, subscription_generation=None):
                     "order_id": order_id, "price": price, "volume": volume,
                     "amount": amount, "direction": direction,
                     "event_time": event_time, "event_raw": event_raw}):
+                if first_seal_trigger:
+                    inst["first_seal_window_triggered"] = True
                 _log("[大单触发] %s 路径=%s 委托=%s 数量=%d股(%.2f手) 金额=%.2f" % (
                     inst["code"], trigger_reason, order_id or "无编号", int(volume),
                     volume / 100.0, amount))
@@ -3402,6 +3474,9 @@ def init(C):
              "candidate_pool,retain_after_opening; "
              "retry_interval=%.1fs,max_attempts=%d" % (
                  L2ORDER_SUBSCRIBE_RETRY_SECONDS, L2ORDER_SUBSCRIBE_MAX_ATTEMPTS))
+        _log("[运行] first_seal_trigger_window=%.1fs "
+             "anchor=earliest_fresh_l2quote_or_l2order" %
+             FIRST_SEAL_TRIGGER_WINDOW_SECONDS)
         _schedule_l2order_subscriptions(C)
         _schedule_strategy_close(C)
         expected_subscriptions = sum(
