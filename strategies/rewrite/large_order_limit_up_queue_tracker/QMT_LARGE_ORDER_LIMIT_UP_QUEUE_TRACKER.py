@@ -20,30 +20,30 @@ STRATEGY_NAME = "large_order_limit_up_queue_tracker"
 ORDER_TYPE_BUY = 1101
 PRICE_TYPE_LIMIT = 11
 
-POOL_TRADE_DATE = "20261201"
+POOL_TRADE_DATE = "20261208"
 
 POOL_ITEMS = (
-    ("002197", 26000.0),
-    ("000889", 26000.0),
-    ("002261", 26000.0),
-    ("000158", 26000.0),
-    ("600520", 26000.0),
-    ("603373", 26000.0),
-    ("603386", 26000.0),
-    ("002298", 26000.0),
-    ("002081", 26000.0),
-    ("603051", 26000.0),
-    ("002272", 26000.0),
-    ("603608", 26000.0),
-    ("000034", 26000.0),
-    ("000026", 26000.0),
-    ("002642", 26000.0),
-    ("000062", 26000.0),
-    ("000409", 26000.0),
-    ("603220", 26000.0),
-    ("600619", 26000.0),
-    ("600589", 26000.0),
-    ("600410", 26000.0),
+    ("002272", 31000.0),
+    ("002868", 31000.0),
+    ("002713", 31000.0),
+    ("603273", 31000.0),
+    ("000711", 31000.0),
+    ("002642", 31000.0),
+    ("002093", 31000.0),
+    ("000034", 31000.0),
+    ("000409", 31000.0),
+    ("000536", 31000.0),
+    ("000555", 31000.0),
+    ("600156", 31000.0),
+    ("002855", 31000.0),
+    ("600120", 31000.0),
+    ("603038", 31000.0),
+    ("002298", 31000.0),
+    ("600171", 31000.0),
+    ("600839", 31000.0),
+    ("000521", 31000.0),
+    ("600198", 31000.0),
+    ("603232", 31000.0),
 )
 
 LARGE_ORDER_MIN_VOLUME_SHARES = 900000
@@ -52,6 +52,7 @@ RESEAL_MIN_SEAL_SECONDS = 10.0
 RESEAL_MIN_PEAK_AMOUNT = 100000000.0
 RESEAL_BREAK_SECONDS = 3.0
 FIRST_SEAL_TRIGGER_WINDOW_SECONDS = 4.0
+RESEAL_TRIGGER_WINDOW_SECONDS = 4.0
 QUEUE_FOLLOW_VERIFY_ORDER_MIN_AMOUNT = 1000000.0
 QUEUE_FOLLOW_VERIFY_MIN_TOTAL_AMOUNT = 10000000.0
 QUEUE_FOLLOW_VERIFY_CANCEL_REASON = "queue_amount_below_threshold"
@@ -89,7 +90,7 @@ L2ORDER_DRAIN_WINDOW_SECONDS = 5.0
 L2ORDER_DRAIN_LOG_INTERVAL_SECONDS = 1.0
 L2ORDER_RESUBSCRIBE_MAX_ATTEMPTS = 2
 QUEUE_CAPTURE_FALLBACK_SECONDS = 1.0
-QUEUE_CANCEL_RATIO_THRESHOLD = 0.50
+QUEUE_CANCEL_RATIO_THRESHOLD = 0.65
 QUEUE_SENTINEL_VOLUME_SHARES = 100
 QUEUE_SENTINEL_PRICE_OFFSET = 0.01
 QUEUE_SENTINEL_LOOKUP_RETRY_SECONDS = 0.1
@@ -1017,6 +1018,9 @@ def _new_instance(code, amount):
         "first_seal_window_passed": False,
         "first_seal_window_triggered": False,
         "break_started": None, "reseal_ready": False,
+        "reseal_window_start_seconds": None,
+        "reseal_window_source": "",
+        "reseal_window_passed": False,
         "retry_reseal_unqualified": False,
         "rearm_quote_cutoff": None, "reseal_break_event": None,
         "seen_order_ids": set(), "seen_order_queue": deque(),
@@ -1248,6 +1252,72 @@ def _first_seal_window_update(inst, event_raw, source, sealed_signal=False):
                 _set_state(
                     inst, STATE_WAIT_REOPEN,
                     "first-seal 4s event-time window passed; wait for reopen/reseal")
+        return False
+    return True
+
+
+def _reseal_window_update(inst, event_raw, source, sealed_signal=False, open_signal=False):
+    """Track one reseal attempt and require a large order within its four-second window."""
+    if inst.get("state") != STATE_WAIT_RESEAL or not inst.get("reseal_ready"):
+        return False
+
+    event_seconds = _event_seconds(event_raw)
+    if event_seconds is None:
+        return False
+
+    start_seconds = inst.get("reseal_window_start_seconds")
+    if open_signal:
+        if start_seconds is not None and event_seconds > start_seconds:
+            inst["break_started"] = _now()
+            inst["reseal_break_event"] = event_seconds
+            inst["reseal_window_start_seconds"] = None
+            inst["reseal_window_source"] = ""
+            inst["reseal_window_passed"] = False
+            _log("[RESEAL_WINDOW_RESET_ON_OPEN] stock=%s event_time=%s "
+                 "action=wait_next_reseal reseal_ready=true" % (
+                     _stock_label(inst["code"], inst),
+                     _format_event_timestamp(event_raw) or str(event_raw or "")))
+        return False
+
+    if not sealed_signal or inst.get("reseal_window_passed"):
+        return False
+
+    break_event = inst.get("reseal_break_event")
+    if break_event is not None and event_seconds <= break_event:
+        return False
+
+    if start_seconds is None:
+        if inst.get("break_started") is None:
+            return False
+        start_seconds = event_seconds
+        inst["reseal_window_start_seconds"] = start_seconds
+        inst["reseal_window_source"] = source
+        _log("[RESEAL_WINDOW_START] stock=%s source=%s event_time=%s "
+             "deadline_event_seconds=%.3f" % (
+                 _stock_label(inst["code"], inst), source,
+                 _format_event_timestamp(event_raw) or str(event_raw or ""),
+                 start_seconds + RESEAL_TRIGGER_WINDOW_SECONDS))
+    elif (event_seconds < start_seconds and
+          not inst.get("reseal_window_passed")):
+        start_seconds = event_seconds
+        inst["reseal_window_start_seconds"] = start_seconds
+        inst["reseal_window_source"] = source
+        _log("[RESEAL_WINDOW_ANCHOR_UPDATE] stock=%s source=%s event_time=%s "
+             "deadline_event_seconds=%.3f" % (
+                 _stock_label(inst["code"], inst), source,
+                 _format_event_timestamp(event_raw) or str(event_raw or ""),
+                 start_seconds + RESEAL_TRIGGER_WINDOW_SECONDS))
+
+    deadline_seconds = start_seconds + RESEAL_TRIGGER_WINDOW_SECONDS
+    if event_seconds > deadline_seconds:
+        if not inst.get("reseal_window_passed"):
+            inst["reseal_window_passed"] = True
+            _log("[RESEAL_WINDOW_PASSED] stock=%s source=%s event_time=%s "
+                 "deadline_event_seconds=%.3f action=wait_confirmed_open" % (
+                     _stock_label(inst["code"], inst),
+                     inst.get("reseal_window_source") or source,
+                     _format_event_timestamp(event_raw) or str(event_raw or ""),
+                     deadline_seconds))
         return False
     return True
 
@@ -2428,6 +2498,8 @@ def _rearm_after_cancel(inst, quote_event_raw):
         queue_pending_cancel_logs=[], sentinel_token=None, sentinel_order_id=None,
         seal_started=None, seal_peak=0.0,
         break_started=None, reseal_ready=False, reseal_break_event=None,
+        reseal_window_start_seconds=None, reseal_window_source="",
+        reseal_window_passed=False,
         retry_reseal_unqualified=True,
         rearm_quote_cutoff=None, last_l2quote={})
     _set_state(inst, STATE_WAIT_REOPEN, "主单零成交撤单，等待开板后直接回封")
@@ -2701,6 +2773,14 @@ def _quote_entry_gate(inst, source):
             reason = ("limit_up_queue_growth" if queue_growth else
                       "limit_up_book" if bid_at_limit else "seal_transition")
             return True, event_time, reason
+        # An order-only reseal attempt can start while the last quote is open.
+        # Accept the first later open quote so it can close that attempt.
+        reseal_start = inst.get("reseal_window_start_seconds")
+        if (bid_at_limit is False and previous is False and
+                inst["state"] == STATE_WAIT_RESEAL and
+                reseal_start is not None and
+                (_event_seconds(_field(source, "time", "stime", "timestamp")) or 0) > reseal_start):
+            return True, event_time, "reseal_window_open"
     day_low = _safe_float(inst.get("day_low"))
     if ((opening and not inst.get("open_price")) or
             (low and (day_low is None or low < day_low)) or
@@ -2842,6 +2922,11 @@ def _handle_quote(code, period, payload):
                 inst, event_raw, "l2quote", sealed_signal=bid_at_limit is True)
         if bid_at_limit is None:
             return
+        if inst["state"] == STATE_WAIT_RESEAL:
+            _reseal_window_update(
+                inst, event_raw, "l2quote",
+                sealed_signal=bid_at_limit is True,
+                open_signal=bid_at_limit is False)
         previous_bid_at_limit = inst.get("last_l2quote", {}).get("bid_at_limit")
         seal_amount = _amount(bid, bid_vol)
         if is_l2quote:
@@ -3065,6 +3150,10 @@ def _handle_l2order(code, payload, subscription_generation=None):
         if inst["state"] in (STATE_READY, STATE_WAIT_REOPEN):
             first_seal_window_allowed = _first_seal_window_update(
                 inst, event_raw, "l2order", sealed_signal=True)
+        reseal_window_allowed = False
+        if inst["state"] == STATE_WAIT_RESEAL:
+            reseal_window_allowed = _reseal_window_update(
+                inst, event_raw, "l2order", sealed_signal=True)
 
         trigger_reason = None
         first_seal_trigger = False
@@ -3074,7 +3163,8 @@ def _handle_l2order(code, payload, subscription_generation=None):
             trigger_reason = "首封大单"
             first_seal_trigger = True
         elif (
-            inst["state"] == STATE_WAIT_RESEAL
+            reseal_window_allowed
+            and inst["state"] == STATE_WAIT_RESEAL
             and inst.get("reseal_ready")
             and inst.get("break_started") is not None
             and _now() - inst["break_started"] >= RESEAL_BREAK_SECONDS
@@ -3477,6 +3567,10 @@ def init(C):
         _log("[运行] first_seal_trigger_window=%.1fs "
              "anchor=earliest_fresh_l2quote_or_l2order" %
              FIRST_SEAL_TRIGGER_WINDOW_SECONDS)
+        _log("[运行] reseal_trigger_window=%.1fs "
+             "anchor=earliest_fresh_l2quote_or_l2order "
+             "reset=confirmed_open reuse_reseal_ready=true" %
+             RESEAL_TRIGGER_WINDOW_SECONDS)
         _schedule_l2order_subscriptions(C)
         _schedule_strategy_close(C)
         expected_subscriptions = sum(
