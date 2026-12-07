@@ -20,16 +20,30 @@ STRATEGY_NAME = "large_order_limit_up_queue_tracker"
 ORDER_TYPE_BUY = 1101
 PRICE_TYPE_LIMIT = 11
 
-POOL_TRADE_DATE = "20261127"
+POOL_TRADE_DATE = "20261201"
 
 POOL_ITEMS = (
-    ("002855", 21000.0),
-    ("002272", 21000.0),
-    ("600589", 21000.0),
-    ("002199", 21000.0),
-    ("600410", 21000.0),
-    ("000818", 21000.0),
-    ("603038", 21000.0),
+    ("002197", 26000.0),
+    ("000889", 26000.0),
+    ("002261", 26000.0),
+    ("000158", 26000.0),
+    ("600520", 26000.0),
+    ("603373", 26000.0),
+    ("603386", 26000.0),
+    ("002298", 26000.0),
+    ("002081", 26000.0),
+    ("603051", 26000.0),
+    ("002272", 26000.0),
+    ("603608", 26000.0),
+    ("000034", 26000.0),
+    ("000026", 26000.0),
+    ("002642", 26000.0),
+    ("000062", 26000.0),
+    ("000409", 26000.0),
+    ("603220", 26000.0),
+    ("600619", 26000.0),
+    ("600589", 26000.0),
+    ("600410", 26000.0),
 )
 
 LARGE_ORDER_MIN_VOLUME_SHARES = 900000
@@ -61,6 +75,8 @@ FRESHNESS_FUTURE_TOLERANCE_MS = 1000.0
 SEEN_ORDER_KEY_MAX_COUNT = 1000
 L2ORDER_PREWARM_SECONDS = 9 * 60 * 60 + 29 * 60 + 50
 L2ORDER_SUBSCRIBE_SECONDS = L2ORDER_PREWARM_SECONDS
+L2ORDER_FRESHNESS_CHECK_SECONDS = 9 * 60 * 60 + 30 * 60 + 15
+L2ORDER_FIRST_RESUBSCRIBE_SECONDS = 9 * 60 * 60 + 30 * 60 + 20
 L2ORDER_STRATEGY_ENABLE_SECONDS = 9 * 60 * 60 + 30 * 60 + 30
 L2ORDER_SUBSCRIBE_GAIN = 0.07
 L2TRANSACTION_SUBSCRIBE_GAIN = 0.06
@@ -123,6 +139,7 @@ _AUCTION_RETRY_TIMER = None
 _L2ORDER_SUBSCRIBE_TIMER = None
 _L2ORDER_ENABLE_TIMER = None
 _L2ORDER_STRATEGY_ENABLED = False
+_L2ORDER_FRESHNESS_ENABLED = False
 _SESSION_CLOSE_TIMER = None
 _SESSION_STRATEGY_STOPPED = False
 
@@ -627,7 +644,7 @@ def _try_subscribe_l2order(C, inst, received_at=None, force=False):
     return True
 
 
-def _resubscribe_l2order(C, inst, received_at, event_raw):
+def _resubscribe_l2order(C, inst, received_at, event_raw, trigger="stale_event"):
     """Reset one stale order stream without stopping the stock strategy."""
     attempts = inst.get("l2order_resubscribe_attempts", 0)
     if attempts >= L2ORDER_RESUBSCRIBE_MAX_ATTEMPTS or C is None:
@@ -653,11 +670,13 @@ def _resubscribe_l2order(C, inst, received_at, event_raw):
     inst["l2order_raw_first_callback_at"] = None
     inst["l2order_first_callback_at"] = None
     inst["l2order_stream_ready"] = False
+    inst["l2order_recovery_fresh_generation"] = None
     inst["l2order_drain_until"] = received_at + L2ORDER_DRAIN_WINDOW_SECONDS
     sub_id = _subscribe(C, inst["code"], "l2order")
-    _log("[L2ORDER_RESUBSCRIBE] code=%s attempt=%d/%d trigger_event=%s "
+    _log("[L2ORDER_RESUBSCRIBE] stock=%s attempt=%d/%d trigger=%s event_time=%s "
          "registered=%s drain_until=%s" % (
-             inst["code"], attempts + 1, L2ORDER_RESUBSCRIBE_MAX_ATTEMPTS,
+             _stock_label(inst["code"], inst), attempts + 1,
+             L2ORDER_RESUBSCRIBE_MAX_ATTEMPTS, trigger,
              _format_event_timestamp(event_raw) or str(event_raw or ""),
              bool(sub_id), _format_local_timestamp(inst["l2order_drain_until"])))
     return bool(sub_id)
@@ -753,7 +772,9 @@ def _subscribe_l2order_now(C, pending=None, prewarm=False):
 
 def _enable_l2order_strategy(C):
     global _L2ORDER_ENABLE_TIMER, _L2ORDER_STRATEGY_ENABLED
+    global _L2ORDER_FRESHNESS_ENABLED
     _L2ORDER_ENABLE_TIMER = None
+    _L2ORDER_FRESHNESS_ENABLED = False
     _L2ORDER_STRATEGY_ENABLED = True
     enabled_at = time.time()
     for inst in _INSTANCES.values():
@@ -765,20 +786,106 @@ def _enable_l2order_strategy(C):
          _dt.datetime.now().strftime("%H:%M:%S.%f")[:-3])
 
 
+def _schedule_l2order_opening_stage(C, target, stage):
+    global _L2ORDER_ENABLE_TIMER
+    try:
+        _L2ORDER_ENABLE_TIMER = C.schedule_run(
+            lambda ContextInfo, s=stage: _l2order_opening_stage(ContextInfo, s),
+            target, repeat_times=0, name="qmt_l2order_opening_stage")
+    except Exception as exc:
+        _log("[L2ORDER_OPENING_TIMER_FAIL] stage=%s target=%s error=%r" %
+             (stage, target.strftime("%H:%M:%S"), exc))
+
+
+def _start_l2order_freshness_check():
+    global _L2ORDER_FRESHNESS_ENABLED
+    _L2ORDER_FRESHNESS_ENABLED = True
+    started_at = time.time()
+    subscribed = 0
+    for inst in _INSTANCES.values():
+        if "l2order" in inst.get("sub_periods", {}).values():
+            inst["l2order_freshness_started_at"] = started_at
+            inst["l2order_recovery_fresh_generation"] = None
+            inst["l2order_stream_ready"] = False
+            subscribed += 1
+    _log("[L2ORDER_FRESHNESS_CHECK_ENABLED] time=%s subscribed=%d "
+         "strategy_enabled=%s" % (
+             _dt.datetime.now().strftime("%H:%M:%S.%f")[:-3], subscribed,
+             _L2ORDER_STRATEGY_ENABLED))
+
+
+def _run_l2order_resubscribe_stage(C, target_seconds):
+    if C is None or _SESSION_STRATEGY_STOPPED:
+        return
+    target_time = "%02d:%02d:%02d" % (
+        target_seconds // 3600, target_seconds % 3600 // 60, target_seconds % 60)
+    received_at = time.time()
+    checked = 0
+    recovered = 0
+    requested = 0
+    failed = 0
+    for inst in _INSTANCES.values():
+        if (inst.get("subscriptions_stopped") or
+                inst["state"] in (STATE_DONE, STATE_SKIPPED) or
+                inst.get("l2order_sub_attempts", 0) <= 0):
+            continue
+        checked += 1
+        generation = inst.get("l2order_subscription_generation", 0)
+        if inst.get("l2order_recovery_fresh_generation") == generation:
+            recovered += 1
+            _log("[L2ORDER_RESUBSCRIBE_SKIP] stock=%s target=%s "
+                 "reason=fresh_event subscription=%s" % (
+                     _stock_label(inst["code"], inst), target_time, generation))
+            continue
+        trigger = "opening_%s" % target_time
+        if _resubscribe_l2order(C, inst, received_at, None, trigger=trigger):
+            requested += 1
+        else:
+            failed += 1
+    _log("[L2ORDER_RESUBSCRIBE_STAGE] target=%s checked=%d fresh=%d "
+         "requested=%d failed=%d" % (
+             target_time, checked, recovered, requested, failed))
+
+
+def _l2order_opening_stage(C, stage):
+    global _L2ORDER_ENABLE_TIMER
+    _L2ORDER_ENABLE_TIMER = None
+    if _SESSION_STRATEGY_STOPPED:
+        return
+    now = _dt.datetime.now()
+    first_retry_target = now.replace(hour=9, minute=30, second=20, microsecond=0)
+    enable_target = now.replace(hour=9, minute=30, second=30, microsecond=0)
+    if stage == "freshness_start":
+        _start_l2order_freshness_check()
+        _schedule_l2order_opening_stage(C, first_retry_target, "retry_1")
+    elif stage == "retry_1":
+        _run_l2order_resubscribe_stage(C, L2ORDER_FIRST_RESUBSCRIBE_SECONDS)
+        _schedule_l2order_opening_stage(C, enable_target, "retry_2")
+    elif stage == "retry_2":
+        _run_l2order_resubscribe_stage(C, L2ORDER_STRATEGY_ENABLE_SECONDS)
+        _enable_l2order_strategy(C)
+
+
 def _schedule_l2order_subscriptions(C):
-    """Prewarm candidate streams before open and enable logic at 09:30:30."""
-    global _L2ORDER_SUBSCRIBE_TIMER, _L2ORDER_ENABLE_TIMER, _L2ORDER_STRATEGY_ENABLED
+    """Prewarm order streams, check freshness before open, then enable at 09:30:30."""
+    global _L2ORDER_SUBSCRIBE_TIMER, _L2ORDER_ENABLE_TIMER
+    global _L2ORDER_STRATEGY_ENABLED, _L2ORDER_FRESHNESS_ENABLED
     now = _dt.datetime.now()
     now_seconds = now.hour * 3600 + now.minute * 60 + now.second
     close_seconds = 14 * 60 * 60 + 57 * 60
     target = now.replace(hour=9, minute=29, second=50, microsecond=0)
+    freshness_target = now.replace(hour=9, minute=30, second=15, microsecond=0)
+    first_retry_target = now.replace(hour=9, minute=30, second=20, microsecond=0)
     enable_target = now.replace(hour=9, minute=30, second=30, microsecond=0)
     if now_seconds >= close_seconds:
         target += _dt.timedelta(days=1)
+        freshness_target += _dt.timedelta(days=1)
+        first_retry_target += _dt.timedelta(days=1)
         enable_target += _dt.timedelta(days=1)
     try:
         if now_seconds >= L2ORDER_STRATEGY_ENABLE_SECONDS:
             _subscribe_l2order_now(C, prewarm=True)
+            _L2ORDER_FRESHNESS_ENABLED = False
             _enable_l2order_strategy(C)
         elif now_seconds >= L2ORDER_PREWARM_SECONDS:
             _subscribe_l2order_now(C, prewarm=True)
@@ -786,26 +893,36 @@ def _schedule_l2order_subscriptions(C):
             _L2ORDER_SUBSCRIBE_TIMER = C.schedule_run(
                 lambda ContextInfo: _subscribe_l2order_now(ContextInfo, prewarm=True), target,
                 repeat_times=0, name="qmt_l2order_prewarm")
-        if now_seconds < L2ORDER_STRATEGY_ENABLE_SECONDS:
-            _L2ORDER_ENABLE_TIMER = C.schedule_run(
-                lambda ContextInfo: _enable_l2order_strategy(ContextInfo), enable_target,
-                repeat_times=0, name="qmt_l2order_enable")
-        _log("[SUBSCRIBE] l2order policy=prewarm:%s enable:%s batch=%d delay=%.1fs drain=%.1fs" %
-             (target.strftime("%Y-%m-%d %H:%M:%S"), enable_target.strftime("%Y-%m-%d %H:%M:%S"),
-              L2ORDER_SUBSCRIBE_BATCH,
-              L2ORDER_SUBSCRIBE_BATCH_DELAY_SECONDS, L2ORDER_DRAIN_WINDOW_SECONDS))
+        if now_seconds < L2ORDER_FRESHNESS_CHECK_SECONDS:
+            _schedule_l2order_opening_stage(C, freshness_target, "freshness_start")
+        elif now_seconds < L2ORDER_FIRST_RESUBSCRIBE_SECONDS:
+            _start_l2order_freshness_check()
+            _schedule_l2order_opening_stage(C, first_retry_target, "retry_1")
+        elif now_seconds < L2ORDER_STRATEGY_ENABLE_SECONDS:
+            _start_l2order_freshness_check()
+            _run_l2order_resubscribe_stage(C, L2ORDER_FIRST_RESUBSCRIBE_SECONDS)
+            _schedule_l2order_opening_stage(C, enable_target, "retry_2")
+        _log("[SUBSCRIBE] l2order policy=prewarm:%s freshness:%s "
+             "resubscribe:%s/%s enable:%s batch=%d delay=%.1fs" %
+             (target.strftime("%Y-%m-%d %H:%M:%S"),
+              freshness_target.strftime("%Y-%m-%d %H:%M:%S"),
+              first_retry_target.strftime("%H:%M:%S"), enable_target.strftime("%H:%M:%S"),
+              enable_target.strftime("%Y-%m-%d %H:%M:%S"), L2ORDER_SUBSCRIBE_BATCH,
+              L2ORDER_SUBSCRIBE_BATCH_DELAY_SECONDS))
     except Exception as exc:
         _log("[SUBSCRIBE] l2order opening timer failed %r" % (exc,))
 
 
 def _stop_strategy_for_close(C):
     """Stop market-data strategy processing when continuous trading ends."""
-    global _SESSION_CLOSE_TIMER, _SESSION_STRATEGY_STOPPED, _L2ORDER_STRATEGY_ENABLED
+    global _SESSION_CLOSE_TIMER, _SESSION_STRATEGY_STOPPED
+    global _L2ORDER_STRATEGY_ENABLED, _L2ORDER_FRESHNESS_ENABLED
     if _SESSION_STRATEGY_STOPPED:
         return
     _SESSION_STRATEGY_STOPPED = True
     _SESSION_CLOSE_TIMER = None
     _L2ORDER_STRATEGY_ENABLED = False
+    _L2ORDER_FRESHNESS_ENABLED = False
     for inst in _INSTANCES.values():
         _queue_capture_finish(inst, "session_close", None, C)
         for sub_id in list(inst.get("sub_ids", [])):
@@ -948,6 +1065,7 @@ def _new_instance(code, amount):
         "l2order_requested_at": None, "l2order_first_callback_at": None,
         "l2order_raw_first_callback_at": None, "l2order_drain_until": None,
         "l2order_stream_ready": False, "l2order_resubscribe_attempts": 0,
+        "l2order_recovery_fresh_generation": None,
         "l2order_subscription_generation": 0,
         "l2order_subscription_metrics": {},
         "l2order_freshness_started_at": None,
@@ -2729,6 +2847,8 @@ def _handle_l2order(code, payload, subscription_generation=None):
     event_raw = _field(source, "time", "stime", "timestamp")
     if subscription_generation is None:
         subscription_generation = inst.get("l2order_subscription_generation", 0)
+    current_subscription = (
+        subscription_generation == inst.get("l2order_subscription_generation", 0))
     metrics_by_generation = inst.setdefault("l2order_subscription_metrics", {})
     subscription_metrics = metrics_by_generation.get(subscription_generation)
     if subscription_metrics is None:
@@ -2760,8 +2880,9 @@ def _handle_l2order(code, payload, subscription_generation=None):
               _format_event_timestamp(event_raw) or str(event_raw or ""),
              "%.0f" % raw_delay if raw_delay is not None else "n/a"))
     _queue_l2order_ingress(inst, source, event_raw, received_at, _C)
-    # Prewarm callbacks are consumed without freshness checks or strategy work.
-    if not _L2ORDER_STRATEGY_ENABLED:
+    # Before the freshness window, consume prewarm callbacks without strategy work.
+    if (not _L2ORDER_STRATEGY_ENABLED and
+            not _L2ORDER_FRESHNESS_ENABLED):
         return
     drain_until = inst.get("l2order_drain_until")
     fresh, event_raw, freshness_delay_ms = _freshness_gate(
@@ -2769,6 +2890,8 @@ def _handle_l2order(code, payload, subscription_generation=None):
     if not fresh:
         subscription_metrics["stale_count"] += 1
         subscription_metrics["stale_since_last_log"] += 1
+        if not _L2ORDER_STRATEGY_ENABLED:
+            return
         if (inst.get("l2order_drain_until") is not None and
                 received_at >= inst["l2order_drain_until"]):
             _resubscribe_l2order(_C, inst, received_at, event_raw)
@@ -2804,13 +2927,17 @@ def _handle_l2order(code, payload, subscription_generation=None):
                  _format_event_timestamp(event_raw) or str(event_raw or ""),
                  "%.0f" % freshness_delay_ms if freshness_delay_ms is not None else "n/a"))
     if not _L2ORDER_STRATEGY_ENABLED:
-        if not inst.get("l2order_stream_ready"):
+        if current_subscription:
+            inst["l2order_recovery_fresh_generation"] = subscription_generation
+        if current_subscription and not inst.get("l2order_stream_ready"):
             inst["l2order_stream_ready"] = True
             inst["l2order_drain_until"] = None
-            _log("[L2ORDER_PREWARM_FRESH] code=%s event_time=%s event_delay_ms=%s" %
-                 (code, _format_event_timestamp(event_raw) or str(event_raw or ""),
-                  "%.0f" % (_latency_ms(_field(source, "time", "stime", "timestamp"), received_at)
-                             or 0.0)))
+            _log("[L2ORDER_FRESHNESS_READY] stock=%s subscription=%s "
+                 "event_time=%s event_delay_ms=%s" % (
+                     _stock_label(code, inst), subscription_generation,
+                     _format_event_timestamp(event_raw) or str(event_raw or ""),
+                     "%.0f" % (freshness_delay_ms
+                                if freshness_delay_ms is not None else 0.0)))
         return
     if not inst.get("l2order_stream_ready"):
         inst["l2order_stream_ready"] = True
@@ -3214,7 +3341,8 @@ def _summary():
 def init(C):
     global _C, _DAY, _LAST_SUMMARY, _AUCTION_RETRY_TIMER
     global _L2ORDER_SUBSCRIBE_TIMER, _L2ORDER_ENABLE_TIMER
-    global _L2ORDER_STRATEGY_ENABLED, _SUB_SUCCESS, _SUB_FAILED
+    global _L2ORDER_STRATEGY_ENABLED, _L2ORDER_FRESHNESS_ENABLED
+    global _SUB_SUCCESS, _SUB_FAILED
     global _SESSION_CLOSE_TIMER, _SESSION_STRATEGY_STOPPED
     with _LOCK:
         _C = C
@@ -3251,6 +3379,7 @@ def init(C):
         _L2ORDER_SUBSCRIBE_TIMER = None
         _L2ORDER_ENABLE_TIMER = None
         _L2ORDER_STRATEGY_ENABLED = False
+        _L2ORDER_FRESHNESS_ENABLED = False
         _SESSION_CLOSE_TIMER = None
         _SESSION_STRATEGY_STOPPED = False
         _SUB_SUCCESS = 0
@@ -3268,7 +3397,8 @@ def init(C):
             _stock_label(inst["code"], inst) for inst in _INSTANCES.values()))
         for inst in _INSTANCES.values():
             _subscribe(C, inst["code"], "l2quote")
-        _log("[运行] l2order_policy=prewarm:09:29:50,enable:09:30:30,"
+        _log("[运行] l2order_policy=prewarm:09:29:50,freshness_check:09:30:15,"
+             "resubscribe:09:30:20/09:30:30,strategy_enable:09:30:30,"
              "candidate_pool,retain_after_opening; "
              "retry_interval=%.1fs,max_attempts=%d" % (
                  L2ORDER_SUBSCRIBE_RETRY_SECONDS, L2ORDER_SUBSCRIBE_MAX_ATTEMPTS))
@@ -3475,7 +3605,10 @@ def stop(C):
     with _LOCK:
         global _AUCTION_RETRY_TIMER, _L2ORDER_SUBSCRIBE_TIMER, _L2ORDER_ENABLE_TIMER
         global _SESSION_CLOSE_TIMER, _SESSION_STRATEGY_STOPPED
+        global _L2ORDER_FRESHNESS_ENABLED, _L2ORDER_STRATEGY_ENABLED
         _SESSION_STRATEGY_STOPPED = True
+        _L2ORDER_FRESHNESS_ENABLED = False
+        _L2ORDER_STRATEGY_ENABLED = False
         if _SESSION_CLOSE_TIMER is not None:
             try:
                 C.cancel_schedule_run("qmt_strategy_close")
