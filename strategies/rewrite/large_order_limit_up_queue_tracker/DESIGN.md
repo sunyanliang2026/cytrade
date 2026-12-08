@@ -18,6 +18,7 @@
 
 ## Boundaries and limitations
 
+- During continuous trading, a fresh `l2quote` latest price must fall strictly below 97% of previous close (below -3%) before the strategy marks the stock `SKIPPED_NEGATIVE_RETURN` and unsubscribes its market streams. A return from -3% through 0% keeps tracking active. Stale negative quotes are ignored, and this exit does not cancel an existing order.
 - The sentinel match uses the submitted sentinel's side, offset price, and 100-share quantity because its L2 entrust number is not available until the event arrives. Another same-stock 100-share buy at that price after submission could match this heuristic.
 - The collection fallback is event-time based. If no event advances beyond the one-second cutoff, collection completes when the strategy stops at the end of continuous trading; sentinel cancellation still runs from its separate local timer.
 - The down-limit field is accepted only when its source date matches the runtime date. If the QMT detail and quote sources expose no current-day down-limit field, no sentinel is submitted; the one-second capture fallback remains available.

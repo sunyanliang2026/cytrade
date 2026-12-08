@@ -69,6 +69,7 @@ DEBUG_LATENCY_WARN_THRESHOLD_MS = 2000.0
 DEBUG_L2ORDER_LATENCY_WARN_THRESHOLD_MS = 1200.0
 DEBUG_LATENCY_WARN_INTERVAL_SECONDS = 10.0
 MAX_SIGNAL_QUOTE_DELAY_MS = 2000.0
+TRACKING_STOP_RETURN_RATIO = -0.03
 FRESHNESS_MAX_DELAY_MS = {
     "l2quote": 2000.0,
     "l2order": 1500.0,
@@ -1418,7 +1419,7 @@ def _skip_negative_latest(inst, last, source, event_time=None, received_at=None)
     previous_close = _safe_float(inst.get("last_close"))
     if (inst["state"] in (STATE_DONE, STATE_SKIPPED) or
             inst.get("subscriptions_stopped") or not last or not previous_close or
-            last >= previous_close):
+            last >= previous_close * (1.0 + TRACKING_STOP_RETURN_RATIO)):
         return False
     latency_ms = (_latency_ms(event_time, received_at)
                   if event_time is not None and received_at is not None else None)
@@ -1432,7 +1433,7 @@ def _skip_negative_latest(inst, last, source, event_time=None, received_at=None)
         return False
     change_pct = (last / previous_close - 1.0) * 100.0
     _cancel_order_lookup(inst)
-    _set_state(inst, STATE_SKIPPED, "latest quote return < 0")
+    _set_state(inst, STATE_SKIPPED, "latest quote return below %.2f%%" % (TRACKING_STOP_RETURN_RATIO * 100.0))
     unsubscribed, failed = _unsubscribe_instance(inst)
     _log("[NEGATIVE_RETURN_EXIT] code=%s source=%s last=%.4f prev_close=%.4f "
          "change_pct=%.4f unsubscribed=%d failed=%d active_subscriptions=%d "

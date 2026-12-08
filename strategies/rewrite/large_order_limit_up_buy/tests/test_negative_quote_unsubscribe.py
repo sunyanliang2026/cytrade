@@ -84,7 +84,7 @@ class NegativeQuoteExitTests(unittest.TestCase):
     def test_negative_l2quote_unsubscribes_all_periods_and_ignores_existing_order(self):
         QMT._handle_quote(self.inst["code"], "l2quote", {
             "stime": "100000",
-            "lastPrice": 9.99,
+            "lastPrice": 9.69,
             "lastClose": 10.0,
             "low": 9.50,
         })
@@ -115,14 +115,14 @@ class NegativeQuoteExitTests(unittest.TestCase):
         self.assertEqual(self.inst["our_traded_qty"], 0)
         self.assertEqual(QMT._COUNTERS["deals"], 0)
         self.assertEqual(self.cancel_calls, [])
-        self.assertTrue(any("change_pct=-0.1000" in line for line in self.logs))
+        self.assertTrue(any("change_pct=-3.1000" in line for line in self.logs))
 
-    def test_nonnegative_l2quote_does_not_trigger_exit(self):
+    def test_return_above_minus_3_percent_does_not_trigger_exit(self):
         QMT._handle_quote(self.inst["code"], "l2quote", {
-            "stime": "100001", "lastPrice": 10.0, "lastClose": 10.0,
+            "stime": "100001", "lastPrice": 9.80, "lastClose": 10.0,
         })
         QMT._handle_quote(self.inst["code"], "l2quote", {
-            "stime": "100002", "lastPrice": 10.01, "lastClose": 10.0, "low": 9.50,
+            "stime": "100002", "lastPrice": 9.71, "lastClose": 10.0, "low": 9.50,
         })
 
         self.assertEqual(self.inst["state"], QMT.STATE_READY)
@@ -134,7 +134,7 @@ class NegativeQuoteExitTests(unittest.TestCase):
         with mock.patch.object(QMT, "_latency_ms", return_value=2500.0):
             QMT._handle_quote(self.inst["code"], "l2quote", {
                 "stime": "100000", "time": "100000.500",
-                "lastPrice": 9.99, "lastClose": 10.0,
+                "lastPrice": 9.69, "lastClose": 10.0,
             })
 
         self.assertEqual(self.inst["state"], QMT.STATE_READY)
@@ -160,7 +160,7 @@ class NegativeQuoteExitTests(unittest.TestCase):
         QMT._SUBSCRIPTIONS[:] = []
         snapshot = {
             self.inst["code"]: {
-                "stime": "100000", "lastPrice": 9.99, "lastClose": 10.0,
+                "stime": "100000", "lastPrice": 9.69, "lastClose": 10.0,
             }
         }
         QMT._initial_quote(self.context, self.inst, snapshot)
