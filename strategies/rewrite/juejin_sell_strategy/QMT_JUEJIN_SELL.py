@@ -29,13 +29,14 @@ PENDING_SIGNAL_MAX_AGE_SECONDS = 5.0
 
 # This pool is the last QMT pool reviewed on 2026-10-23. Update both the
 # date and rows before running the model on another trading day.
-POOL_TRADE_DATE = "20261028"
+POOL_TRADE_DATE = "20261208"
 SELL_POOL = (
-    ("000810", 0, 2800),
-    ("600715", 0, 13300),
-    ("600826", 0, 2700),
-    ("000678", 0, 1500),
-    ("603390", 0, 2200),
+    ("000536", 0, 7000),
+    ("603887", 0, 2000),
+    ("002579", 0, 1200),
+    ("002642", 0, 1200),
+    ("603206", 0, 900 ),
+    ("600171", 0, 800 ),
 )
 
 LIMIT_UP_CONFIRM_AMOUNT = 120000000.0

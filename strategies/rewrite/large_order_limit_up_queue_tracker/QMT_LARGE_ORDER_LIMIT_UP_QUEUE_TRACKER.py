@@ -23,28 +23,29 @@ PRICE_TYPE_LIMIT = 11
 POOL_TRADE_DATE = "20261208"
 
 POOL_ITEMS = (
-    ("002272", 31000.0),
-    ("002868", 31000.0),
-    ("002713", 31000.0),
+    ("002897", 31000.0),
+    ("002843", 31000.0),
     ("603273", 31000.0),
-    ("000711", 31000.0),
-    ("002642", 31000.0),
-    ("002093", 31000.0),
-    ("000034", 31000.0),
-    ("000409", 31000.0),
-    ("000536", 31000.0),
-    ("000555", 31000.0),
-    ("600156", 31000.0),
     ("002855", 31000.0),
-    ("600120", 31000.0),
-    ("603038", 31000.0),
-    ("002298", 31000.0),
-    ("600171", 31000.0),
-    ("600839", 31000.0),
+    ("002868", 31000.0),
+    ("002272", 31000.0),
     ("000521", 31000.0),
-    ("600198", 31000.0),
-    ("603232", 31000.0),
+    ("001280", 31000.0),
+    ("002338", 31000.0),
+    ("002456", 31000.0),
+    ("603169", 31000.0),
+    ("002331", 31000.0),
+    ("603360", 31000.0),
+    ("002131", 31000.0),
+    ("603803", 31000.0),
+    ("600505", 31000.0),
+    ("002467", 31000.0),
+    ("603098", 31000.0),
+    ("000716", 31000.0),
+    ("603316", 31000.0),
+    ("600255", 31000.0),
 )
+
 
 LARGE_ORDER_MIN_VOLUME_SHARES = 900000
 LARGE_ORDER_MIN_AMOUNT = 5000000.0
@@ -1256,7 +1257,8 @@ def _first_seal_window_update(inst, event_raw, source, sealed_signal=False):
     return True
 
 
-def _reseal_window_update(inst, event_raw, source, sealed_signal=False, open_signal=False):
+def _reseal_window_update(inst, event_raw, source, sealed_signal=False,
+                         open_signal=False, open_transition=False):
     """Track one reseal attempt and require a large order within its four-second window."""
     if inst.get("state") != STATE_WAIT_RESEAL or not inst.get("reseal_ready"):
         return False
@@ -1268,15 +1270,18 @@ def _reseal_window_update(inst, event_raw, source, sealed_signal=False, open_sig
     start_seconds = inst.get("reseal_window_start_seconds")
     if open_signal:
         if start_seconds is not None and event_seconds > start_seconds:
-            inst["break_started"] = _now()
-            inst["reseal_break_event"] = event_seconds
+            if open_transition:
+                inst["break_started"] = _now()
+                inst["reseal_break_event"] = event_seconds
             inst["reseal_window_start_seconds"] = None
             inst["reseal_window_source"] = ""
             inst["reseal_window_passed"] = False
             _log("[RESEAL_WINDOW_RESET_ON_OPEN] stock=%s event_time=%s "
-                 "action=wait_next_reseal reseal_ready=true" % (
+                 "open_transition=%s action=wait_next_reseal "
+                 "reseal_ready=true" % (
                      _stock_label(inst["code"], inst),
-                     _format_event_timestamp(event_raw) or str(event_raw or "")))
+                     _format_event_timestamp(event_raw) or str(event_raw or ""),
+                     str(bool(open_transition)).lower()))
         return False
 
     if not sealed_signal or inst.get("reseal_window_passed"):
@@ -2922,12 +2927,14 @@ def _handle_quote(code, period, payload):
                 inst, event_raw, "l2quote", sealed_signal=bid_at_limit is True)
         if bid_at_limit is None:
             return
+        previous_bid_at_limit = inst.get("last_l2quote", {}).get("bid_at_limit")
         if inst["state"] == STATE_WAIT_RESEAL:
             _reseal_window_update(
                 inst, event_raw, "l2quote",
                 sealed_signal=bid_at_limit is True,
-                open_signal=bid_at_limit is False)
-        previous_bid_at_limit = inst.get("last_l2quote", {}).get("bid_at_limit")
+                open_signal=bid_at_limit is False,
+                open_transition=(previous_bid_at_limit is True and
+                                 bid_at_limit is False))
         seal_amount = _amount(bid, bid_vol)
         if is_l2quote:
             # Keep only the latest scalar quote state needed by the strategy.
