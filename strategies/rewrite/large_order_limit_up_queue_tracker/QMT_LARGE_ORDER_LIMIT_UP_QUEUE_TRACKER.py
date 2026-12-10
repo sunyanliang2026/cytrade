@@ -1276,7 +1276,7 @@ def _first_seal_window_update(inst, event_raw, source, sealed_signal=False):
 
 def _reseal_window_update(inst, event_raw, source, sealed_signal=False,
                          open_signal=False, open_transition=False):
-    """Track one reseal attempt and require a large order within its four-second window."""
+    """Track the quote-confirmed reseal window and check incoming order times."""
     if inst.get("state") != STATE_WAIT_RESEAL or not inst.get("reseal_ready"):
         return False
 
@@ -1301,7 +1301,8 @@ def _reseal_window_update(inst, event_raw, source, sealed_signal=False,
                      str(bool(open_transition)).lower()))
         return False
 
-    if not sealed_signal or inst.get("reseal_window_passed"):
+    quote_sealed = source == "l2quote" and sealed_signal
+    if inst.get("reseal_window_passed") or (source != "l2order" and not quote_sealed):
         return False
 
     break_event = inst.get("reseal_break_event")
@@ -1311,6 +1312,9 @@ def _reseal_window_update(inst, event_raw, source, sealed_signal=False,
     if start_seconds is None:
         if inst.get("break_started") is None:
             return False
+        if not quote_sealed:
+            # A qualified order can trigger before quote confirmation without starting the window.
+            return source == "l2order"
         start_seconds = event_seconds
         inst["reseal_window_start_seconds"] = start_seconds
         inst["reseal_window_source"] = source
@@ -1319,8 +1323,7 @@ def _reseal_window_update(inst, event_raw, source, sealed_signal=False,
                  _stock_label(inst["code"], inst), source,
                  _format_event_timestamp(event_raw) or str(event_raw or ""),
                  start_seconds + RESEAL_TRIGGER_WINDOW_SECONDS))
-    elif (event_seconds < start_seconds and
-          not inst.get("reseal_window_passed")):
+    elif quote_sealed and event_seconds < start_seconds:
         start_seconds = event_seconds
         inst["reseal_window_start_seconds"] = start_seconds
         inst["reseal_window_source"] = source
@@ -1341,7 +1344,7 @@ def _reseal_window_update(inst, event_raw, source, sealed_signal=False,
                      _format_event_timestamp(event_raw) or str(event_raw or ""),
                      deadline_seconds))
         return False
-    return True
+    return event_seconds >= start_seconds
 
 
 def _limit_price(inst, quote=None):
@@ -3394,7 +3397,7 @@ def _handle_l2order(code, payload, subscription_generation=None):
         reseal_window_allowed = False
         if inst["state"] == STATE_WAIT_RESEAL:
             reseal_window_allowed = _reseal_window_update(
-                inst, event_raw, "l2order", sealed_signal=True)
+                inst, event_raw, "l2order")
 
         trigger_reason = None
         first_seal_trigger = False
