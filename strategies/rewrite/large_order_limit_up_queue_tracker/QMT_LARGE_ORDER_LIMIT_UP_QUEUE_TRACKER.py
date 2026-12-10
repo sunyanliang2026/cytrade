@@ -20,32 +20,40 @@ STRATEGY_NAME = "large_order_limit_up_queue_tracker"
 ORDER_TYPE_BUY = 1101
 PRICE_TYPE_LIMIT = 11
 
-POOL_TRADE_DATE = "20261208"
+POOL_TRADE_DATE = "20261210"
 
 POOL_ITEMS = (
-    ("002897", 31000.0),
-    ("002843", 31000.0),
-    ("603273", 31000.0),
-    ("002855", 31000.0),
-    ("002868", 31000.0),
-    ("002272", 31000.0),
+    ("002786", 31000.0),
     ("000521", 31000.0),
-    ("001280", 31000.0),
-    ("002338", 31000.0),
-    ("002456", 31000.0),
-    ("603169", 31000.0),
-    ("002331", 31000.0),
-    ("603360", 31000.0),
-    ("002131", 31000.0),
-    ("603803", 31000.0),
-    ("600505", 31000.0),
-    ("002467", 31000.0),
+    ("603040", 31000.0),
+    ("603112", 31000.0),
+    ("000721", 31000.0),
     ("603098", 31000.0),
-    ("000716", 31000.0),
+    ("002467", 31000.0),
     ("603316", 31000.0),
     ("600255", 31000.0),
+    ("000555", 31000.0),
+    ("600198", 31000.0),
+    ("003005", 31000.0),
+    ("002076", 31000.0),
+    ("600654", 31000.0),
+    ("600173", 31000.0),
+    ("603051", 31000.0),
+    ("002338", 31000.0),
+    ("002456", 31000.0),
+    ("603360", 31000.0),
+    ("002642", 31000.0),
+    ("600120", 31000.0),
+    ("000066", 31000.0),
+    ("603929", 31000.0),
+    ("000905", 31000.0),
+    ("603025", 31000.0),
+    ("000888", 31000.0),
+    ("001212", 31000.0),
+    ("688698", 31000.0),
+    ("002339", 31000.0),
+    ("603203", 31000.0),
 )
-
 
 LARGE_ORDER_MIN_VOLUME_SHARES = 900000
 LARGE_ORDER_MIN_AMOUNT = 5000000.0
@@ -93,6 +101,8 @@ L2ORDER_DRAIN_LOG_INTERVAL_SECONDS = 1.0
 L2ORDER_RESUBSCRIBE_MAX_ATTEMPTS = 2
 QUEUE_CAPTURE_FALLBACK_SECONDS = 1.0
 QUEUE_CANCEL_RATIO_THRESHOLD = 0.65
+QUEUE_CANCEL_RATIO_2MIN_WINDOW_SECONDS = 120.0
+QUEUE_CANCEL_RATIO_2MIN_THRESHOLD = 0.35
 QUEUE_SENTINEL_VOLUME_SHARES = 100
 QUEUE_SENTINEL_PRICE_OFFSET = 0.01
 QUEUE_SENTINEL_LOOKUP_RETRY_SECONDS = 0.1
@@ -929,6 +939,7 @@ def _stop_strategy_for_close(C):
     _L2ORDER_FRESHNESS_ENABLED = False
     for inst in _INSTANCES.values():
         _queue_capture_finish(inst, "session_close", None, C)
+        _stop_queue_cancel_windows(inst, "session_close", C)
         for sub_id in list(inst.get("sub_ids", [])):
             period = inst.get("sub_periods", {}).get(sub_id)
             if period not in ("l2quote", "l2order", "l2transaction"):
@@ -1052,6 +1063,10 @@ def _new_instance(code, amount):
         "queue_capture_boundary_complete": False,
         "queue_capture_total_volume": 0.0,
         "queue_cancel_ratio_triggered": False,
+        "queue_cancel_window_generation": 0,
+        "queue_cancel_window_active": None,
+        "queue_cancel_windows": [],
+        "queue_cancel_window_triggered": False,
         "queue_pending_cancel_logs": [],
         "sentinel_token": None, "sentinel_submit_at": None,
         "sentinel_submit_pending": False, "sentinel_submit_result": None,
@@ -1206,7 +1221,8 @@ def _opening_low_filter_met(inst):
 
 
 def _first_seal_window_update(inst, event_raw, source, sealed_signal=False):
-    """Track fresh limit-up evidence and close the initial trigger path after four seconds."""
+    """Track the first confirmed limit-up quote and its event-time window."""
+    quote_sealed = source == "l2quote" and sealed_signal
     state = inst.get("state")
     if state not in (STATE_READY, STATE_WAIT_REOPEN):
         return False
@@ -1219,7 +1235,7 @@ def _first_seal_window_update(inst, event_raw, source, sealed_signal=False):
 
     start_seconds = inst.get("first_seal_window_start_seconds")
     if start_seconds is None:
-        if state != STATE_READY or not sealed_signal:
+        if state != STATE_READY or not quote_sealed:
             return False
         start_seconds = event_seconds
         inst["first_seal_window_start_seconds"] = start_seconds
@@ -1229,7 +1245,7 @@ def _first_seal_window_update(inst, event_raw, source, sealed_signal=False):
                  _stock_label(inst["code"], inst), source,
                  _format_event_timestamp(event_raw) or str(event_raw or ""),
                  start_seconds + FIRST_SEAL_TRIGGER_WINDOW_SECONDS))
-    elif (sealed_signal and not inst.get("first_seal_window_passed") and
+    elif (quote_sealed and not inst.get("first_seal_window_passed") and
           event_seconds < start_seconds):
         start_seconds = event_seconds
         inst["first_seal_window_start_seconds"] = start_seconds
@@ -1255,7 +1271,7 @@ def _first_seal_window_update(inst, event_raw, source, sealed_signal=False):
                     inst, STATE_WAIT_REOPEN,
                     "first-seal 4s event-time window passed; wait for reopen/reseal")
         return False
-    return True
+    return event_seconds >= start_seconds
 
 
 def _reseal_window_update(inst, event_raw, source, sealed_signal=False,
@@ -1707,11 +1723,17 @@ def _queue_capture_add_order(inst, event_key, order_id, volume, amount,
         "event_raw": event_raw, "event_seconds": event_seconds,
         "index": len(inst["queue_capture_orders"]) + 1,
         "cancel_volume": 0.0, "cancel_event_keys": set(),
+        "window_cancel_volume": 0.0,
     }
     inst["queue_capture_order_keys"].add(key)
     inst["queue_capture_orders"].append(record)
     if order_id:
         inst["queue_tracked_orders"][order_id] = record
+    window = inst.get("queue_cancel_window_active")
+    if window is not None:
+        window["orders"].append(record)
+        if order_id:
+            window["orders_by_id"][order_id] = record
     return record
 
 
@@ -1723,6 +1745,143 @@ def _queue_log_cancel(inst, record, cancel_volume, source, event_raw):
              int(record["volume"]), int(cancel_volume),
              int(record["cancel_volume"]), status, source,
               _format_event_timestamp(event_raw) or str(event_raw or "")))
+
+
+def _queue_cancel_window_totals(window):
+    total_volume = sum(
+        max(0.0, _safe_float(record.get("volume")) or 0.0)
+        for record in window.get("orders", []))
+    cancelled_volume = sum(
+        min(max(0.0, _safe_float(record.get("volume")) or 0.0),
+            max(0.0, _safe_float(record.get("window_cancel_volume")) or 0.0))
+        for record in window.get("orders", []))
+    return cancelled_volume, total_volume
+
+
+def _queue_cancel_window_summary(inst, window, reason):
+    if window.get("summary_logged"):
+        return False
+    cancelled_volume, total_volume = _queue_cancel_window_totals(window)
+    ratio = 100.0 * cancelled_volume / total_volume if total_volume > 0 else 0.0
+    reached = total_volume > 0 and cancelled_volume >= (
+        total_volume * QUEUE_CANCEL_RATIO_2MIN_THRESHOLD)
+    _log("[QUEUE_CANCEL_RATIO_2MIN_SUMMARY] code=%s reason=%s trigger_event=%s "
+         "deadline=%s elapsed_seconds=%.1f cancelled_shares=%d total_shares=%d "
+         "ratio=%.2f%% threshold=%.0f%% reached=%s capture_complete=%s "
+         "main_submit_accepted=%s tracking_stopped=%s" % (
+             _stock_label(inst["code"], inst), reason,
+             _format_event_timestamp(window.get("trigger_event")) or
+             str(window.get("trigger_event") or ""),
+             _format_local_timestamp(window.get("deadline_epoch")),
+             max(0.0, time.time() - (window.get("trigger_epoch") or time.time())),
+             int(cancelled_volume), int(total_volume), ratio,
+             QUEUE_CANCEL_RATIO_2MIN_THRESHOLD * 100.0,
+             "true" if reached else "false",
+             "true" if window.get("boundary_complete") else "false",
+             "true" if window.get("main_submit_accepted") else "false",
+             window.get("tracking_stopped_reason") or "no"))
+    window["summary_logged"] = True
+    window["summary_ratio"] = ratio
+    return True
+
+
+def _queue_cancel_window_check(inst, window=None, ContextInfo=None):
+    window = window or inst.get("queue_cancel_window_active")
+    if (not window or not window.get("boundary_complete") or
+            not window.get("main_submit_accepted") or
+            window.get("threshold_triggered")):
+        return False
+    cancelled_volume, total_volume = _queue_cancel_window_totals(window)
+    if (total_volume <= 0 or
+            cancelled_volume < total_volume * QUEUE_CANCEL_RATIO_2MIN_THRESHOLD):
+        return False
+    window["threshold_triggered"] = True
+    active_round = (
+        inst.get("queue_cancel_window_active") is window and
+        inst.get("submit_token") == window.get("submit_token"))
+    can_cancel = (
+        active_round and
+        inst.get("state") not in (STATE_DONE, STATE_SKIPPED) and
+        not inst.get("cancel_confirmed"))
+    if active_round:
+        inst["queue_cancel_window_triggered"] = True
+    cancel_pending = bool(inst.get("cancel_requested") or inst.get("cancel_due"))
+    if can_cancel and cancel_pending:
+        action = "cancel_already_pending"
+    elif can_cancel:
+        action = "cancel_our_order"
+    else:
+        action = "none_round_inactive_or_terminal"
+    _log("[QUEUE_CANCEL_RATIO_2MIN_TRIGGER] code=%s trigger_event=%s "
+         "cancelled_shares=%d total_shares=%d ratio=%.2f%% threshold=%.0f%% "
+         "operator=ge action=%s" % (
+             _stock_label(inst["code"], inst),
+             _format_event_timestamp(window.get("trigger_event")) or
+             str(window.get("trigger_event") or ""),
+             int(cancelled_volume), int(total_volume),
+             100.0 * cancelled_volume / total_volume,
+             QUEUE_CANCEL_RATIO_2MIN_THRESHOLD * 100.0, action))
+    if can_cancel:
+        _request_cancel(inst, "queue_cancel_ratio_2min_40pct", ContextInfo)
+    return can_cancel
+
+
+def _queue_cancel_window_deadline(ContextInfo, code, generation):
+    with _LOCK:
+        inst = _INSTANCES.get(code)
+        if not inst:
+            return
+        window = None
+        for candidate in inst.get("queue_cancel_windows", []):
+            if candidate.get("generation") == generation:
+                window = candidate
+                break
+        if not window or window.get("summary_logged"):
+            return
+        window["timer"] = None
+        _queue_cancel_window_check(inst, window, ContextInfo)
+        _queue_cancel_window_summary(inst, window, "deadline")
+
+
+def _queue_schedule_cancel_window(inst, window):
+    if _C is None or not callable(getattr(_C, "schedule_run", None)):
+        _log("[QUEUE_CANCEL_RATIO_2MIN_TIMER_FAIL] code=%s reason=schedule_unavailable" % (
+            _stock_label(inst["code"], inst)))
+        return False
+    try:
+        code = inst["code"]
+        generation = window["generation"]
+        due_at = _dt.datetime.fromtimestamp(window["deadline_epoch"])
+        window["timer"] = _C.schedule_run(
+            lambda ContextInfo, c=code, g=generation:
+                _queue_cancel_window_deadline(ContextInfo, c, g),
+            due_at, repeat_times=0,
+            name="qmt_queue_cancel_2min_%s_%d" % (code, generation))
+        _log("[QUEUE_CANCEL_RATIO_2MIN_TIMER] code=%s trigger_event=%s deadline=%s "
+             "delay_seconds=%.1f scheduled=true" % (
+                 _stock_label(inst["code"], inst),
+                 _format_event_timestamp(window.get("trigger_event")) or
+                 str(window.get("trigger_event") or ""),
+                 _format_local_timestamp(window.get("deadline_epoch")),
+                 max(0.0, window["deadline_epoch"] - time.time())))
+        return True
+    except Exception as exc:
+        _log("[QUEUE_CANCEL_RATIO_2MIN_TIMER_FAIL] code=%s error=%r" % (
+            _stock_label(inst["code"], inst), exc))
+        return False
+
+
+def _stop_queue_cancel_windows(inst, reason, ContextInfo=None):
+    for window in inst.get("queue_cancel_windows", []):
+        timer = window.get("timer")
+        if timer is not None and ContextInfo is not None:
+            try:
+                ContextInfo.cancel_schedule_run(timer)
+            except Exception:
+                pass
+        window["timer"] = None
+        if not window.get("summary_logged"):
+            _queue_cancel_window_summary(inst, window, reason)
 
 
 def _queue_cancel_ratio_check(inst, ContextInfo=None):
@@ -1753,7 +1912,7 @@ def _queue_cancel_ratio_check(inst, ContextInfo=None):
 
 
 def _queue_track_cancel(inst, order_id, cancel_volume, source, event_raw,
-                        ContextInfo=None):
+                        ContextInfo=None, received_at=None):
     order_id = str(order_id or "")
     record = inst.get("queue_tracked_orders", {}).get(order_id)
     if not record:
@@ -1764,12 +1923,38 @@ def _queue_track_cancel(inst, order_id, cancel_volume, source, event_raw,
         return False
     record["cancel_event_keys"].add(event_key)
     record["cancel_volume"] += cancel_volume
+    window = inst.get("queue_cancel_window_active")
+    window_record = (window.get("orders_by_id", {}).get(order_id)
+                     if window is not None else None)
+    event_epoch = _event_epoch_seconds(
+        event_raw, time.time() if received_at is None else received_at)
+    if (window_record is record and event_epoch is not None and
+            window["trigger_epoch"] <= event_epoch <= window["deadline_epoch"]):
+        order_volume = max(0.0, _safe_float(record.get("volume")) or 0.0)
+        previous_window_cancel = max(
+            0.0, _safe_float(record.get("window_cancel_volume")) or 0.0)
+        record["window_cancel_volume"] = min(
+            order_volume, previous_window_cancel + cancel_volume)
+        _queue_cancel_window_check(inst, window, ContextInfo)
+        if window.get("summary_logged"):
+            cancelled_volume, total_volume = _queue_cancel_window_totals(window)
+            ratio = (100.0 * cancelled_volume / total_volume
+                     if total_volume > 0 else 0.0)
+            _log("[QUEUE_CANCEL_RATIO_2MIN_UPDATE] code=%s event_time=%s "
+                 "cancelled_shares=%d total_shares=%d ratio=%.2f%% "
+                 "threshold_reached=%s late_callback=true" % (
+                     _stock_label(inst["code"], inst),
+                     _format_event_timestamp(event_raw) or str(event_raw or ""),
+                     int(cancelled_volume), int(total_volume), ratio,
+                     "true" if window.get("threshold_triggered") else "false"))
     if inst.get("queue_capture_active"):
         inst["queue_pending_cancel_logs"].append(
             (record, cancel_volume, source, event_raw))
     else:
         _queue_log_cancel(inst, record, cancel_volume, source, event_raw)
         _queue_cancel_ratio_check(inst, ContextInfo)
+        _queue_cancel_window_check(
+            inst, inst.get("queue_cancel_window_active"), ContextInfo)
     return True
 
 
@@ -1784,6 +1969,10 @@ def _queue_capture_finish(inst, reason, event_raw=None, ContextInfo=None):
     inst["queue_capture_total_volume"] = sum(
         max(0.0, _safe_float(item.get("volume")) or 0.0)
         for item in inst["queue_capture_orders"])
+    window = inst.get("queue_cancel_window_active")
+    if window is not None:
+        window["boundary_complete"] = inst["queue_capture_boundary_complete"]
+        window["capture_reason"] = reason
     quantities = ",".join(str(int(item["volume"]))
                           for item in inst["queue_capture_orders"])
     _log("[QUEUE_CAPTURE_COMPLETE] code=%s boundary=%s trigger_event=%s "
@@ -1800,6 +1989,8 @@ def _queue_capture_finish(inst, reason, event_raw=None, ContextInfo=None):
     inst["queue_pending_cancel_logs"] = []
     _check_validation(inst, ContextInfo)
     _queue_cancel_ratio_check(inst, ContextInfo)
+    _queue_cancel_window_check(
+        inst, inst.get("queue_cancel_window_active"), ContextInfo)
     if ((inst.get("sentinel_submit_pending") or inst.get("sentinel_order_id")) and
             not inst.get("sentinel_cancel_confirmed")):
         _cancel_sentinel_timeout(inst)
@@ -1820,9 +2011,13 @@ def _queue_capture_start(inst, trigger_order_key, trigger_order):
         return False
     event_raw = trigger_order.get("event_raw")
     trigger_seconds = _event_seconds(event_raw)
+    now = _dt.datetime.now()
+    now_epoch = time.time()
     if trigger_seconds is None:
-        now = _dt.datetime.now()
         trigger_seconds = now.hour * 3600 + now.minute * 60 + now.second + now.microsecond / 1000000.0
+    trigger_epoch = _event_epoch_seconds(event_raw, now_epoch)
+    if trigger_epoch is None:
+        trigger_epoch = now_epoch
     inst["queue_capture_active"] = True
     inst["queue_capture_started_at"] = time.time()
     inst["queue_capture_trigger_seconds"] = trigger_seconds
@@ -1839,6 +2034,23 @@ def _queue_capture_start(inst, trigger_order_key, trigger_order):
     inst["queue_capture_boundary_complete"] = False
     inst["queue_capture_total_volume"] = 0.0
     inst["queue_cancel_ratio_triggered"] = False
+    inst["queue_cancel_window_generation"] += 1
+    window = {
+        "generation": inst["queue_cancel_window_generation"],
+        "trigger_epoch": trigger_epoch,
+        "deadline_epoch": trigger_epoch + QUEUE_CANCEL_RATIO_2MIN_WINDOW_SECONDS,
+        "trigger_event": event_raw or "",
+        "submit_token": inst.get("submit_token"),
+        "orders": [], "orders_by_id": {},
+        "boundary_complete": False, "main_submit_accepted": False,
+        "threshold_triggered": False, "summary_logged": False,
+        "summary_ratio": None, "tracking_stopped_reason": "",
+        "capture_reason": "", "timer": None,
+    }
+    inst["queue_cancel_window_active"] = window
+    inst.setdefault("queue_cancel_windows", []).append(window)
+    inst["queue_cancel_window_triggered"] = False
+    _queue_schedule_cancel_window(inst, window)
     inst["sentinel_token"] = None
     inst["sentinel_submit_at"] = None
     inst["sentinel_submit_pending"] = False
@@ -1907,7 +2119,8 @@ def _queue_l2order_ingress(inst, source, event_raw, received_at, ContextInfo=Non
 
     if is_cancel and order_id:
         _queue_track_cancel(
-            inst, order_id, volume, "l2order", event_raw, ContextInfo)
+            inst, order_id, volume, "l2order", event_raw, ContextInfo,
+            received_at=received_at)
 
 
 def _cancel_sentinel_lookup(inst):
@@ -2367,6 +2580,9 @@ def _submit(inst, reason, trigger_order_key=None, trigger_order=None):
             main_order_rejected = (
                 order_result is False or str(order_result) == "-1")
             inst["queue_main_submit_accepted"] = not main_order_rejected
+            window = inst.get("queue_cancel_window_active")
+            if window is not None:
+                window["main_submit_accepted"] = not main_order_rejected
             if queue_capture_started:
                 _log("[QUEUE_MAIN_PASSORDER_RETURNED] code=%s result=%r "
                      "passorder_ms=%.1f accepted=%s" % (
@@ -2375,6 +2591,7 @@ def _submit(inst, reason, trigger_order_key=None, trigger_order=None):
                 if not main_order_rejected:
                     _check_validation(inst, _C)
                     _queue_cancel_ratio_check(inst)
+                    _queue_cancel_window_check(inst, window, _C)
                     if inst.get("queue_capture_active"):
                         _submit_queue_sentinel(inst)
                     else:
@@ -2457,8 +2674,11 @@ def _confirm_cancel(inst, status=None):
         inst.get("our_traded_qty", 0), inst.get("our_order_qty", 0)))
     if inst.get("our_traded_qty", 0) > 0 or status == "53":
         _set_state(inst, STATE_DONE, "主单撤单后结束")
-    elif (inst.get("cancel_due_reason") == QUEUE_FOLLOW_VERIFY_CANCEL_REASON
-            or inst.get("queue_cancel_ratio_triggered")):
+    elif (inst.get("cancel_due_reason") in (
+              QUEUE_FOLLOW_VERIFY_CANCEL_REASON,
+              "queue_cancel_ratio_2min_40pct")
+            or inst.get("queue_cancel_ratio_triggered")
+            or inst.get("queue_cancel_window_triggered")):
         if inst.get("rearm_quote_cutoff") is None:
             inst["rearm_quote_cutoff"] = _wall_seconds_since_midnight()
     else:
@@ -2487,6 +2707,9 @@ def _rearm_after_cancel(inst, quote_event_raw):
     _cancel_sentinel_lookup(inst)
     _cancel_sentinel_timeout(inst)
     _cancel_sentinel_cancel_timer(inst)
+    window = inst.get("queue_cancel_window_active")
+    if window is not None:
+        window["tracking_stopped_reason"] = "main_zero_fill_cancel_rearmed"
     inst.update(
         our_order_id=None, our_order_qty=0, our_order_status="",
         validation_order_id=None, submit_token=None, submit_reason="",
@@ -2499,6 +2722,7 @@ def _rearm_after_cancel(inst, quote_event_raw):
         trigger_order_id=None, trigger_order_key=None,
         queue_capture_active=False, queue_capture_complete=False,
         queue_capture_boundary_complete=False, queue_cancel_ratio_triggered=False,
+        queue_cancel_window_active=None, queue_cancel_window_triggered=False,
         queue_capture_total_volume=0.0, queue_capture_orders=[],
         queue_capture_order_keys=set(), queue_tracked_orders={},
         queue_pending_cancel_logs=[], sentinel_token=None, sentinel_order_id=None,
@@ -2628,7 +2852,9 @@ def _check_validation(inst, ContextInfo=None):
                      len(inst.get("queue_capture_orders", [])), qualifying_count,
                      qualifying_amount, QUEUE_FOLLOW_VERIFY_MIN_TOTAL_AMOUNT))
             _request_cancel(inst, QUEUE_FOLLOW_VERIFY_CANCEL_REASON, ContextInfo)
-    if (inst.get("queue_cancel_ratio_triggered") and not inst.get("cancel_confirmed") and
+    if ((inst.get("queue_cancel_ratio_triggered") or
+         inst.get("queue_cancel_window_triggered")) and
+            not inst.get("cancel_confirmed") and
             not inst.get("cancel_requested")):
         _request_cancel(
             inst, inst.get("cancel_due_reason") or
@@ -3157,7 +3383,14 @@ def _handle_l2order(code, payload, subscription_generation=None):
         first_seal_window_allowed = False
         if inst["state"] in (STATE_READY, STATE_WAIT_REOPEN):
             first_seal_window_allowed = _first_seal_window_update(
-                inst, event_raw, "l2order", sealed_signal=True)
+                inst, event_raw, "l2order")
+        # A qualified large order can trigger before the quote confirms the seal.
+        first_seal_before_quote = (
+            inst["state"] == STATE_READY
+            and inst.get("first_seal_window_start_seconds") is None
+            and not inst.get("first_seal_window_triggered")
+            and _event_seconds(event_raw) is not None
+        )
         reseal_window_allowed = False
         if inst["state"] == STATE_WAIT_RESEAL:
             reseal_window_allowed = _reseal_window_update(
@@ -3165,7 +3398,7 @@ def _handle_l2order(code, payload, subscription_generation=None):
 
         trigger_reason = None
         first_seal_trigger = False
-        if (first_seal_window_allowed
+        if ((first_seal_window_allowed or first_seal_before_quote)
                 and _is_large_order_trigger(volume, amount)
                 and _opening_low_filter_met(inst)):
             trigger_reason = "首封大单"
@@ -3216,7 +3449,8 @@ def _handle_l2transaction(code, payload):
         cancel_volume = _safe_float(
             _field(source, "volume", "tradeVolume", "trade_volume")) or 0
         _queue_track_cancel(
-            inst, order_id, cancel_volume, "l2transaction", event_raw)
+            inst, order_id, cancel_volume, "l2transaction", event_raw,
+            received_at=received_at)
     trigger_order_id = str(inst.get("trigger_order_id") or "")
     if not trigger_order_id or order_id != trigger_order_id:
         return
@@ -3812,6 +4046,7 @@ def stop(C):
             _L2ORDER_ENABLE_TIMER = None
         for inst in _INSTANCES.values():
             _queue_capture_finish(inst, "model_stop", None, C)
+            _stop_queue_cancel_windows(inst, "model_stop", C)
             _cancel_order_lookup(inst)
             _cancel_request_timer(inst)
         for sub_id in list(_SUBSCRIPTIONS):
