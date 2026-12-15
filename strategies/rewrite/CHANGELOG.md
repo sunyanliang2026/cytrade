@@ -1,5 +1,16 @@
 # 变更记录
 
+## 2026-12-15（队列跟踪版修正 l2order 排空计时与盘中稳态重订边界）
+
+- 运行证据：`1215.log` 中 `002364.SZ 中恒电气`、`002467.SZ 二六三` 因上午 11:08 偶发延迟后 `l2order_drain_until` 未清零，在 13:00:01 午后开盘首条延迟即误触发 `L2ORDER_RESUBSCRIBE`（耗时 7.68s/8.73s，而同期未重订股票自然追平）；同时 `l2order_drain_until` 每次陈旧回调都会往后顺延 5 秒，导致真正初始积压时窗口不断漂移。
+- 修改文件：`large_order_limit_up_queue_tracker/QMT_LARGE_ORDER_LIMIT_UP_QUEUE_TRACKER.py`、`large_order_limit_up_queue_tracker/DESIGN.md`、`large_order_limit_up_queue_tracker/README.md`、`large_order_limit_up_queue_tracker/tests/test_l2order_drain_and_resubscribe.py`。
+- 行为变化（方案 A，仅队列跟踪版）：
+  - 新增 `l2order_stale_since` / `l2order_stale_first_delay_ms` 固定记录本轮连续过期起点；当前订阅收到任意新鲜 `l2order` 均立即清零 `l2order_stale_since`、`l2order_stale_first_delay_ms` 和 `l2order_drain_until`（稳态恢复时输出 `[L2ORDER_DRAIN_RECOVERED]`）。
+  - 初始未就绪阶段（`l2order_stream_ready=False`）的 5 秒排空截止时刻固定不再顺延；保留 09:30:20 / 09:30:30 开盘重订阶段。
+  - 进入盘中稳态（`l2order_stream_ready=True`）后不再自动重订，仅按 `mode=drain_only` 自然排空并限频记录 `[L2ORDER_DRAIN]`（附 `elapsed_s`、`first_delay_ms`、`delay_ms`）；`STATE_DONE`、`STATE_SKIPPED`、已停订、`queue_capture_active` 以及旧代际迟到回调均禁止触发重订。
+- 验证结果：GBK 严格解码通过、`py_compile` 编译通过、`unittest` 5 项离线回归测试全部通过（覆盖稳态偶发/午后拥堵只排空不重订、初始未就绪固定 5 秒窗口与额度耗尽清零、旧代际迟到回调隔离、`STATE_DONE`/`queue_capture_active` 禁重订、盘前恢复阶段不受影响）；未在 QMT 实机环境运行或部署。
+- 安全边界：不触及下单、撤单、阈值、账户或仓位逻辑，未修改基础打板版；待人工审阅确认后由本机拉取并同步到 QMT 目录重新编译运行。
+
 ## 2026-12-09（队列跟踪版增加两分钟撤单比例）
 
 - 队列跟踪版新增从触发大单事件时间起算的 120 秒撤单比例规则，使用同一采集集合的股数口径，达到或超过可配置的 40% 阈值后请求撤销我方主单；原有 65% 累计撤单规则保留。

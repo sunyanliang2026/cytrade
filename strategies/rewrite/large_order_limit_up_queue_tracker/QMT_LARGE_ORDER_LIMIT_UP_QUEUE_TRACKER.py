@@ -640,6 +640,8 @@ def _try_subscribe_l2order(C, inst, received_at=None, force=False):
     inst["l2order_sub_attempts"] = attempts + 1
     inst["l2order_requested_at"] = received_at
     inst["l2order_drain_until"] = received_at + L2ORDER_DRAIN_WINDOW_SECONDS
+    inst["l2order_stale_since"] = None
+    inst["l2order_stale_first_delay_ms"] = None
     inst["l2order_stream_ready"] = False
     started = _now()
     if "l2order" not in inst.get("sub_periods", {}).values():
@@ -661,7 +663,10 @@ def _try_subscribe_l2order(C, inst, received_at=None, force=False):
 def _resubscribe_l2order(C, inst, received_at, event_raw, trigger="stale_event"):
     """Reset one stale order stream without stopping the stock strategy."""
     attempts = inst.get("l2order_resubscribe_attempts", 0)
-    if attempts >= L2ORDER_RESUBSCRIBE_MAX_ATTEMPTS or C is None:
+    if (attempts >= L2ORDER_RESUBSCRIBE_MAX_ATTEMPTS or C is None or
+            inst.get("subscriptions_stopped") or
+            inst.get("state") in (STATE_DONE, STATE_SKIPPED) or
+            inst.get("queue_capture_active")):
         return False
     old_ids = [sub_id for sub_id in list(inst.get("sub_ids", []))
                if inst.get("sub_periods", {}).get(sub_id) == "l2order"]
@@ -685,6 +690,8 @@ def _resubscribe_l2order(C, inst, received_at, event_raw, trigger="stale_event")
     inst["l2order_first_callback_at"] = None
     inst["l2order_stream_ready"] = False
     inst["l2order_recovery_fresh_generation"] = None
+    inst["l2order_stale_since"] = None
+    inst["l2order_stale_first_delay_ms"] = None
     inst["l2order_drain_until"] = received_at + L2ORDER_DRAIN_WINDOW_SECONDS
     sub_id = _subscribe(C, inst["code"], "l2order")
     _log("[L2ORDER_RESUBSCRIBE] stock=%s attempt=%d/%d trigger=%s event_time=%s "
@@ -795,6 +802,8 @@ def _enable_l2order_strategy(C):
         if "l2order" in inst.get("sub_periods", {}).values():
             inst["l2order_freshness_started_at"] = enabled_at
             inst["l2order_drain_until"] = enabled_at + L2ORDER_DRAIN_WINDOW_SECONDS
+            inst["l2order_stale_since"] = None
+            inst["l2order_stale_first_delay_ms"] = None
             inst["l2order_stream_ready"] = False
     _log("[L2ORDER_STRATEGY_ENABLED] time=%s" %
          _dt.datetime.now().strftime("%H:%M:%S.%f")[:-3])
@@ -820,6 +829,8 @@ def _start_l2order_freshness_check():
         if "l2order" in inst.get("sub_periods", {}).values():
             inst["l2order_freshness_started_at"] = started_at
             inst["l2order_recovery_fresh_generation"] = None
+            inst["l2order_stale_since"] = None
+            inst["l2order_stale_first_delay_ms"] = None
             inst["l2order_stream_ready"] = False
             subscribed += 1
     _log("[L2ORDER_FRESHNESS_CHECK_ENABLED] time=%s subscribed=%d "
@@ -841,6 +852,7 @@ def _run_l2order_resubscribe_stage(C, target_seconds):
     for inst in _INSTANCES.values():
         if (inst.get("subscriptions_stopped") or
                 inst["state"] in (STATE_DONE, STATE_SKIPPED) or
+                inst.get("queue_capture_active") or
                 inst.get("l2order_sub_attempts", 0) <= 0):
             continue
         checked += 1
@@ -1090,6 +1102,7 @@ def _new_instance(code, amount):
         "l2order_candidate": None, "l2order_sub_attempts": 0,
         "l2order_requested_at": None, "l2order_first_callback_at": None,
         "l2order_raw_first_callback_at": None, "l2order_drain_until": None,
+        "l2order_stale_since": None, "l2order_stale_first_delay_ms": None,
         "l2order_stream_ready": False, "l2order_resubscribe_attempts": 0,
         "l2order_recovery_fresh_generation": None,
         "l2order_subscription_generation": 0,
@@ -3267,7 +3280,6 @@ def _handle_l2order(code, payload, subscription_generation=None):
     if (not _L2ORDER_STRATEGY_ENABLED and
             not _L2ORDER_FRESHNESS_ENABLED):
         return
-    drain_until = inst.get("l2order_drain_until")
     fresh, event_raw, freshness_delay_ms = _freshness_gate(
         code, "l2order", source, received_at, record_latest=False)
     if not fresh:
@@ -3275,10 +3287,23 @@ def _handle_l2order(code, payload, subscription_generation=None):
         subscription_metrics["stale_since_last_log"] += 1
         if not _L2ORDER_STRATEGY_ENABLED:
             return
-        if (inst.get("l2order_drain_until") is not None and
-                received_at >= inst["l2order_drain_until"]):
-            _resubscribe_l2order(_C, inst, received_at, event_raw)
-        inst["l2order_drain_until"] = received_at + L2ORDER_DRAIN_WINDOW_SECONDS
+        if current_subscription:
+            if inst.get("l2order_stale_since") is None:
+                inst["l2order_stale_since"] = received_at
+                inst["l2order_stale_first_delay_ms"] = freshness_delay_ms
+            if (not inst.get("l2order_stream_ready") and
+                    inst.get("state") not in (STATE_DONE, STATE_SKIPPED) and
+                    not inst.get("queue_capture_active")):
+                if inst.get("l2order_resubscribe_attempts", 0) >= L2ORDER_RESUBSCRIBE_MAX_ATTEMPTS:
+                    inst["l2order_drain_until"] = None
+                else:
+                    drain_until = inst.get("l2order_drain_until")
+                    if drain_until is None:
+                        inst["l2order_drain_until"] = (
+                            received_at + L2ORDER_DRAIN_WINDOW_SECONDS)
+                    elif received_at >= drain_until:
+                        if not _resubscribe_l2order(_C, inst, received_at, event_raw):
+                            inst["l2order_drain_until"] = None
         last_drain_log_at = subscription_metrics.get("drain_last_log_at")
         if (last_drain_log_at is None or
                 received_at - last_drain_log_at >= L2ORDER_DRAIN_LOG_INTERVAL_SECONDS):
@@ -3287,14 +3312,24 @@ def _handle_l2order(code, payload, subscription_generation=None):
             subscription_metrics["stale_logged_count"] += batch_count
             subscription_metrics["drain_log_count"] += 1
             subscription_metrics["drain_last_log_at"] = received_at
-            _log("[L2ORDER_DRAIN] code=%s subscription=%s sub_id=%s "
-                 "stale_total=%d batch=%d suppressed=%d event_time=%s retry_until=%s" %
+            stale_since = inst.get("l2order_stale_since") if current_subscription else None
+            elapsed_s = (max(0.0, received_at - stale_since)
+                         if stale_since is not None else 0.0)
+            first_delay_ms = (inst.get("l2order_stale_first_delay_ms")
+                              if current_subscription else None)
+            drain_until = inst.get("l2order_drain_until") if current_subscription else None
+            mode = "drain_only" if inst.get("l2order_stream_ready") else "initial_drain"
+            _log("[L2ORDER_DRAIN] code=%s subscription=%s sub_id=%s mode=%s "
+                 "stale_total=%d batch=%d suppressed=%d elapsed_s=%.1f "
+                 "first_delay_ms=%s delay_ms=%s event_time=%s retry_until=%s" %
                  (code, subscription_generation,
-                  subscription_metrics.get("sub_id") or "pending",
+                  subscription_metrics.get("sub_id") or "pending", mode,
                   subscription_metrics["stale_count"], batch_count,
-                  max(0, batch_count - 1),
+                  max(0, batch_count - 1), elapsed_s,
+                  "%.0f" % first_delay_ms if first_delay_ms is not None else "n/a",
+                  "%.0f" % freshness_delay_ms if freshness_delay_ms is not None else "n/a",
                   _format_event_timestamp(event_raw) or str(event_raw or ""),
-                  _format_local_timestamp(inst["l2order_drain_until"])))
+                  _format_local_timestamp(drain_until) if drain_until else "none"))
         return
     first_fresh_callback = subscription_metrics.get("fresh_first_at") is None
     if first_fresh_callback:
@@ -3312,9 +3347,11 @@ def _handle_l2order(code, payload, subscription_generation=None):
     if not _L2ORDER_STRATEGY_ENABLED:
         if current_subscription:
             inst["l2order_recovery_fresh_generation"] = subscription_generation
+            inst["l2order_stale_since"] = None
+            inst["l2order_stale_first_delay_ms"] = None
+            inst["l2order_drain_until"] = None
         if current_subscription and not inst.get("l2order_stream_ready"):
             inst["l2order_stream_ready"] = True
-            inst["l2order_drain_until"] = None
             _log("[L2ORDER_FRESHNESS_READY] stock=%s subscription=%s "
                  "event_time=%s event_delay_ms=%s" % (
                      _stock_label(code, inst), subscription_generation,
@@ -3322,12 +3359,27 @@ def _handle_l2order(code, payload, subscription_generation=None):
                      "%.0f" % (freshness_delay_ms
                                 if freshness_delay_ms is not None else 0.0)))
         return
-    if not inst.get("l2order_stream_ready"):
-        inst["l2order_stream_ready"] = True
+    if current_subscription:
+        stale_since = inst.get("l2order_stale_since")
+        first_delay_ms = inst.get("l2order_stale_first_delay_ms")
+        was_ready = bool(inst.get("l2order_stream_ready"))
+        inst["l2order_stale_since"] = None
+        inst["l2order_stale_first_delay_ms"] = None
         inst["l2order_drain_until"] = None
-        _log("[L2ORDER_STREAM_READY] code=%s subscription=%s sub_id=%s" %
-             (code, subscription_generation,
-              subscription_metrics.get("sub_id") or "pending"))
+        if was_ready and stale_since is not None:
+            _log("[L2ORDER_DRAIN_RECOVERED] code=%s subscription=%s sub_id=%s "
+                 "elapsed_s=%.2f first_delay_ms=%s delay_ms=%s event_time=%s" % (
+                     code, subscription_generation,
+                     subscription_metrics.get("sub_id") or "pending",
+                     max(0.0, received_at - stale_since),
+                     "%.0f" % first_delay_ms if first_delay_ms is not None else "n/a",
+                     "%.0f" % freshness_delay_ms if freshness_delay_ms is not None else "n/a",
+                     _format_event_timestamp(event_raw) or str(event_raw or "")))
+        if not was_ready:
+            inst["l2order_stream_ready"] = True
+            _log("[L2ORDER_STREAM_READY] code=%s subscription=%s sub_id=%s" %
+                 (code, subscription_generation,
+                  subscription_metrics.get("sub_id") or "pending"))
     with _LOCK:
         inst = _INSTANCES.get(code)
         if (_SESSION_STRATEGY_STOPPED or not inst or
