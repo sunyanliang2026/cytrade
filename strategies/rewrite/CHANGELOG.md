@@ -1,5 +1,18 @@
 # 变更记录
 
+## 2026-12-16（新增全新重构版 Juejin 卖出策略 V2）
+
+- 背景：审查原 `juejin_sell_strategy/QMT_JUEJIN_SELL.py` 后，按需求在独立目录 `juejin_sell_v2/` 从零重构全新卖出模型，不覆盖原策略。
+- 新增文件：`juejin_sell_v2/QMT_JUEJIN_SELL_V2.py`、`juejin_sell_v2/DESIGN.md`、`juejin_sell_v2/README.md`、`juejin_sell_v2/tests/test_juejin_sell_v2.py`；并在 `strategies/rewrite/README.md` 登记。
+- 核心设计与修复：
+  - 分层重写为 `QuoteSnapshot` / `SellIntent` / `OrderTicket` / `StockContext` / `SignalEngine` / `PositionCache` / `JuejinSellRuntime`，仅订阅 `l2quote`，加入 2 秒新鲜度、未来时间与乱序过滤；
+  - 严格区分集合竞价、静默/午休与连续竞价，集合竞价虚拟价不再污染 `open_price` / `day_high` / `day_low`；
+  - 修复封死跌停（`bid == 0`）无法触发跌停清仓的死代码问题，按确认口径卖出账户全部可卖数量；
+  - 所有卖出限价统一裁剪到 `[limit_down, limit_up]` 并保留两位小数；
+  - 修复迟到成交复活终态单、异步 `order_callback` 未回放早到成交、未绑定 `order_id` 丢撤单、撤单失败不重试、无 `token` 外部单误绑以及涨停回封未重置 5 分钟计时等缺陷；
+  - 沿用 `ENABLE_LIVE_ORDERS = True` 与 `ACCOUNT_ID = "32011276"`，默认空池保护（`POOL_TRADE_DATE = ""`、`SELL_POOL = ()`）。
+- 验证结果：UTF-8 解码、`py_compile` 编译与 `unittest` 19 项离线单元测试全部通过；未同步到 QMT 部署目录，实机回调与委托行为需在 QMT 实盘环境验证。
+
 ## 2026-12-15（队列跟踪版修正 l2order 排空计时与盘中稳态重订边界）
 
 - 运行证据：`1215.log` 中 `002364.SZ 中恒电气`、`002467.SZ 二六三` 因上午 11:08 偶发延迟后 `l2order_drain_until` 未清零，在 13:00:01 午后开盘首条延迟即误触发 `L2ORDER_RESUBSCRIBE`（耗时 7.68s/8.73s，而同期未重订股票自然追平）；同时 `l2order_drain_until` 每次陈旧回调都会往后顺延 5 秒，导致真正初始积压时窗口不断漂移。

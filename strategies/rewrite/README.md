@@ -15,6 +15,7 @@ stop(ContextInfo)
 - `large_order_limit_up_buy/QMT_LARGE_ORDER_LIMIT_UP_BUY.py`：可复制到 QMT 原生 Python 目录运行的当前脚本，编码保持 `gbk`。
 - `large_order_limit_up_queue_tracker/`：基于当前打板脚本建立的独立队列撤单跟踪策略副本，不覆盖原策略或现有 QMT 部署文件。
 - `juejin_sell_strategy/`：Juejin 卖出策略原生模型、规则说明和离线测试。
+- `juejin_sell_v2/`：基于现有 Juejin 卖出规则全新重构的独立原生模型（仅订阅 `l2quote`、2 秒新鲜度、修复跌停清仓与异步委托状态机）。
 - `sell_below_x_percent/`：独立的阈值回落卖出模型；先涨过可配置阈值，之后跌破时卖出。
 - `overnight_limit_up_buy/`：独立的隔夜涨停买入原生模型。
 - `large_order_limit_up_buy/DESIGN.md`：设计文档到代码状态机和事件处理的映射，以及当前差异。
