@@ -113,7 +113,6 @@ L2_PERIODS = set(PERIODS)
 VALIDATED_SUBMIT_REASONS = frozenset(("首封大单", "回封大单"))
 STATE_WAIT_INITIAL = "WAIT_INITIAL_QUOTE"
 STATE_READY = "READY"
-STATE_WAIT_REOPEN = "WAIT_REOPEN"
 STATE_WAIT_RESEAL = "WAIT_RESEAL"
 STATE_DONE = "DONE"
 STATE_SKIPPED = "SKIPPED_NEGATIVE_RETURN"
@@ -1042,11 +1041,11 @@ def _new_instance(code, amount):
         "first_seal_window_source": "",
         "first_seal_window_passed": False,
         "first_seal_window_triggered": False,
+        "first_seal_reset_event": None,
         "break_started": None, "reseal_ready": False,
         "reseal_window_start_seconds": None,
         "reseal_window_source": "",
         "reseal_window_passed": False,
-        "retry_reseal_unqualified": False,
         "rearm_quote_cutoff": None, "reseal_break_event": None,
         "seen_order_ids": set(), "seen_order_queue": deque(),
         "seen_cancel_event_keys": set(), "seen_cancel_event_queue": deque(),
@@ -1233,11 +1232,59 @@ def _opening_low_filter_met(inst):
     return bool(opening and day_low is not None and day_low < opening * 0.985)
 
 
+def _enter_wait_reseal_wait_open(inst, reason):
+    inst["break_started"] = None
+    inst["reseal_ready"] = False
+    inst["reseal_break_event"] = None
+    inst["reseal_window_start_seconds"] = None
+    inst["reseal_window_source"] = ""
+    inst["reseal_window_passed"] = True
+    if inst.get("state") != STATE_WAIT_RESEAL:
+        _set_state(inst, STATE_WAIT_RESEAL, reason)
+    else:
+        _log("[状态] %s 保持 %s reason=%s" % (
+            _stock_label(inst["code"], inst), STATE_WAIT_RESEAL, reason))
+
+
+def _activate_reseal_on_open(inst, event_raw, reason="确认开板解锁回封"):
+    inst["break_started"] = _now()
+    inst["reseal_ready"] = True
+    inst["reseal_break_event"] = _event_seconds(event_raw)
+    inst["reseal_window_start_seconds"] = None
+    inst["reseal_window_source"] = ""
+    inst["reseal_window_passed"] = False
+    _log("[RESEAL_READY_ON_OPEN] stock=%s event_time=%s action=wait_next_reseal "
+         "reseal_ready=true reason=%s" % (
+             _stock_label(inst["code"], inst),
+             _format_event_timestamp(event_raw) or str(event_raw or ""),
+             reason))
+
+
+def _reset_first_seal_window_on_open(inst, event_raw):
+    event_seconds = _event_seconds(event_raw)
+    had_window = (
+        inst.get("first_seal_window_start_seconds") is not None or
+        inst.get("first_seal_window_passed") or
+        inst.get("first_seal_window_triggered")
+    )
+    if event_seconds is not None:
+        inst["first_seal_reset_event"] = event_seconds
+    inst["first_seal_window_start_seconds"] = None
+    inst["first_seal_window_source"] = ""
+    inst["first_seal_window_passed"] = False
+    inst["first_seal_window_triggered"] = False
+    if had_window:
+        _log("[FIRST_SEAL_WINDOW_RESET_ON_OPEN] stock=%s event_time=%s "
+             "action=wait_next_first_seal" % (
+                 _stock_label(inst["code"], inst),
+                 _format_event_timestamp(event_raw) or str(event_raw or "")))
+
+
 def _first_seal_window_update(inst, event_raw, source, sealed_signal=False):
     """Track the first confirmed limit-up quote and its event-time window."""
     quote_sealed = source == "l2quote" and sealed_signal
     state = inst.get("state")
-    if state not in (STATE_READY, STATE_WAIT_REOPEN):
+    if state != STATE_READY:
         return False
     if inst.get("first_seal_window_triggered"):
         return False
@@ -1245,10 +1292,13 @@ def _first_seal_window_update(inst, event_raw, source, sealed_signal=False):
     event_seconds = _event_seconds(event_raw)
     if event_seconds is None:
         return False
+    reset_event = inst.get("first_seal_reset_event")
+    if reset_event is not None and event_seconds <= reset_event:
+        return False
 
     start_seconds = inst.get("first_seal_window_start_seconds")
     if start_seconds is None:
-        if state != STATE_READY or not quote_sealed:
+        if inst.get("first_seal_window_passed") or not quote_sealed:
             return False
         start_seconds = event_seconds
         inst["first_seal_window_start_seconds"] = start_seconds
@@ -1274,15 +1324,11 @@ def _first_seal_window_update(inst, event_raw, source, sealed_signal=False):
         if not inst.get("first_seal_window_passed"):
             inst["first_seal_window_passed"] = True
             _log("[FIRST_SEAL_WINDOW_PASSED] stock=%s source=%s event_time=%s "
-                 "deadline_event_seconds=%.3f action=wait_reopen "
+                 "deadline_event_seconds=%.3f action=wait_confirmed_open "
                  "in_window_l2order_callbacks_still_eligible=true" % (
                      _stock_label(inst["code"], inst), source,
                      _format_event_timestamp(event_raw) or str(event_raw or ""),
                      deadline_seconds))
-            if inst.get("state") == STATE_READY:
-                _set_state(
-                    inst, STATE_WAIT_REOPEN,
-                    "first-seal 4s event-time window passed; wait for reopen/reseal")
         return False
     return event_seconds >= start_seconds
 
@@ -2742,13 +2788,17 @@ def _rearm_after_cancel(inst, quote_event_raw):
         queue_capture_total_volume=0.0, queue_capture_orders=[],
         queue_capture_order_keys=set(), queue_tracked_orders={},
         queue_pending_cancel_logs=[], sentinel_token=None, sentinel_order_id=None,
-        seal_started=None, seal_peak=0.0,
-        break_started=None, reseal_ready=False, reseal_break_event=None,
-        reseal_window_start_seconds=None, reseal_window_source="",
-        reseal_window_passed=False,
-        retry_reseal_unqualified=True,
         rearm_quote_cutoff=None, last_l2quote={})
-    _set_state(inst, STATE_WAIT_REOPEN, "主单零成交撤单，等待开板后直接回封")
+    if inst["state"] == STATE_READY:
+        # Keep seal_started / seal_peak so opening determines whether this seal qualified.
+        inst["first_seal_window_passed"] = True
+        inst["first_seal_window_triggered"] = True
+        _log("[状态] %s 保持 %s reason=主单零成交撤单，等待开板结算封板资格" % (
+            _stock_label(inst["code"], inst), STATE_READY))
+    else:
+        inst["seal_started"] = None
+        inst["seal_peak"] = 0.0
+        _enter_wait_reseal_wait_open(inst, "主单零成交撤单，等待开板后重新回封")
     return True
 
 
@@ -3021,6 +3071,15 @@ def _quote_entry_gate(inst, source):
             reason = ("limit_up_queue_growth" if queue_growth else
                       "limit_up_book" if bid_at_limit else "seal_transition")
             return True, event_time, reason
+        if (bid_at_limit is False and inst["state"] == STATE_WAIT_RESEAL and
+                not inst.get("reseal_ready")):
+            return True, event_time, "wait_reseal_open"
+        if (bid_at_limit is False and inst["state"] == STATE_READY and
+                (inst.get("seal_started") is not None or
+                 inst.get("first_seal_window_start_seconds") is not None or
+                 inst.get("first_seal_window_passed") or
+                 inst.get("first_seal_window_triggered"))):
+            return True, event_time, "first_seal_open"
         # An order-only reseal attempt can start while the last quote is open.
         # Accept the first later open quote so it can close that attempt.
         reseal_start = inst.get("reseal_window_start_seconds")
@@ -3165,19 +3224,9 @@ def _handle_quote(code, period, payload):
             return
         raw_bid_vol = _field(data, "bidVol", "bidVolume", "bid1_volume", "bidVolume1")
         bid_at_limit = _seal_book_status(bid, limit_up, raw_bid_vol)
-        if inst["state"] in (STATE_READY, STATE_WAIT_REOPEN):
-            _first_seal_window_update(
-                inst, event_raw, "l2quote", sealed_signal=bid_at_limit is True)
         if bid_at_limit is None:
             return
         previous_bid_at_limit = inst.get("last_l2quote", {}).get("bid_at_limit")
-        if inst["state"] == STATE_WAIT_RESEAL:
-            _reseal_window_update(
-                inst, event_raw, "l2quote",
-                sealed_signal=bid_at_limit is True,
-                open_signal=bid_at_limit is False,
-                open_transition=(previous_bid_at_limit is True and
-                                 bid_at_limit is False))
         seal_amount = _amount(bid, bid_vol)
         if is_l2quote:
             # Keep only the latest scalar quote state needed by the strategy.
@@ -3203,30 +3252,52 @@ def _handle_quote(code, period, payload):
                      limit_up or 0.0, event_raw or event_time))
         if inst["state"] == STATE_WAIT_INITIAL:
             if bid_at_limit:
-                _set_state(inst, STATE_WAIT_REOPEN, "盘中启动时已在涨停价，等待回封")
+                _enter_wait_reseal_wait_open(inst, "盘中启动时已在涨停价，等待开板后回封")
             else:
                 _set_state(inst, STATE_READY, "收到连续竞价有效行情")
-        if inst["state"] in (STATE_READY, STATE_WAIT_REOPEN):
+        if inst["state"] == STATE_READY:
             if bid_at_limit:
                 if inst["seal_started"] is None:
                     inst["seal_started"] = _now()
                 inst["seal_peak"] = max(inst["seal_peak"], seal_amount)
+                _first_seal_window_update(
+                    inst, event_raw, "l2quote", sealed_signal=True)
             else:
-                if inst.get("retry_reseal_unqualified"):
+                had_seal_or_window = (
+                    inst["seal_started"] is not None or
+                    inst.get("first_seal_window_start_seconds") is not None or
+                    inst.get("first_seal_window_passed") or
+                    inst.get("first_seal_window_triggered")
+                )
+                qualified_seal = (
+                    inst["seal_started"] is not None and
+                    _now() - inst["seal_started"] > RESEAL_MIN_SEAL_SECONDS and
+                    inst["seal_peak"] >= RESEAL_MIN_PEAK_AMOUNT
+                )
+                inst["seal_started"] = None
+                inst["seal_peak"] = 0.0
+                if qualified_seal:
                     inst["break_started"] = _now()
                     inst["reseal_ready"] = True
                     inst["reseal_break_event"] = _event_seconds(event_raw)
-                    inst["retry_reseal_unqualified"] = False
-                    _set_state(inst, STATE_WAIT_RESEAL, "撤单后开板，跳过封板时长和峰值门槛")
-                elif inst["seal_started"] is not None:
-                    inst["break_started"] = _now()
-                    if _now() - inst["seal_started"] > RESEAL_MIN_SEAL_SECONDS and inst["seal_peak"] >= RESEAL_MIN_PEAK_AMOUNT:
-                        inst["reseal_ready"] = True
-                        inst["reseal_break_event"] = _event_seconds(event_raw)
-                        _set_state(inst, STATE_WAIT_RESEAL, "合格封板开板")
-                inst["seal_started"] = None
-                inst["seal_peak"] = 0.0
+                    inst["reseal_window_start_seconds"] = None
+                    inst["reseal_window_source"] = ""
+                    inst["reseal_window_passed"] = False
+                    _set_state(inst, STATE_WAIT_RESEAL, "合格封板开板")
+                elif had_seal_or_window:
+                    _reset_first_seal_window_on_open(inst, event_raw)
             return
+        if inst["state"] == STATE_WAIT_RESEAL:
+            if not inst.get("reseal_ready"):
+                if bid_at_limit is False:
+                    _activate_reseal_on_open(inst, event_raw)
+            else:
+                _reseal_window_update(
+                    inst, event_raw, "l2quote",
+                    sealed_signal=bid_at_limit is True,
+                    open_signal=bid_at_limit is False,
+                    open_transition=(previous_bid_at_limit is True and
+                                     bid_at_limit is False))
         _check_validation(inst)
 
 
@@ -3385,7 +3456,7 @@ def _handle_l2order(code, payload, subscription_generation=None):
         if (_SESSION_STRATEGY_STOPPED or not inst or
             inst.get("subscriptions_stopped") or inst["state"] == STATE_SKIPPED):
             return
-        if inst["state"] in (STATE_READY, STATE_WAIT_REOPEN):
+        if inst["state"] == STATE_READY:
             _first_seal_window_update(inst, event_raw, "l2order")
         requested_at = inst.get("l2order_requested_at")
         if requested_at is not None and inst.get("l2order_first_callback_at") is None:
@@ -3436,15 +3507,20 @@ def _handle_l2order(code, payload, subscription_generation=None):
             return
 
         first_seal_window_allowed = False
-        if inst["state"] in (STATE_READY, STATE_WAIT_REOPEN):
+        if inst["state"] == STATE_READY:
             first_seal_window_allowed = _first_seal_window_update(
                 inst, event_raw, "l2order")
         # A qualified large order can trigger before the quote confirms the seal.
+        order_event_seconds = _event_seconds(event_raw)
+        first_seal_reset_event = inst.get("first_seal_reset_event")
         first_seal_before_quote = (
             inst["state"] == STATE_READY
             and inst.get("first_seal_window_start_seconds") is None
+            and not inst.get("first_seal_window_passed")
             and not inst.get("first_seal_window_triggered")
-            and _event_seconds(event_raw) is not None
+            and order_event_seconds is not None
+            and (first_seal_reset_event is None or
+                 order_event_seconds > first_seal_reset_event)
         )
         reseal_window_allowed = False
         if inst["state"] == STATE_WAIT_RESEAL:
@@ -3665,7 +3741,7 @@ def _initial_quote(C, inst, full_ticks=None):
         bid = _safe_float(raw_bid[0] if isinstance(raw_bid, (list, tuple)) else raw_bid)
         if stime and "092500" <= stime <= "092505" and inst["limit_up"] and bid:
             if abs(bid - inst["limit_up"]) < 1e-8:
-                _set_state(inst, STATE_WAIT_REOPEN, "竞价已封板")
+                _enter_wait_reseal_wait_open(inst, "竞价已封板，等待开板后回封")
             else:
                 _set_state(inst, STATE_READY, "竞价未封板")
         else:
@@ -3694,7 +3770,17 @@ def _summary():
         bid_at_limit = inst.get("last_l2quote", {}).get("bid_at_limit")
         book_state = ("涨停封板" if bid_at_limit is True else
                       "未封板" if bid_at_limit is False else "待确认")
-        label = "%s（盘口：%s）" % (_stock_label(inst["code"], inst), book_state)
+        sub_state = ""
+        if display_state == STATE_READY and (
+                inst.get("first_seal_window_passed") or
+                inst.get("first_seal_window_triggered")):
+            sub_state = "，待开板重置"
+        elif display_state == STATE_WAIT_RESEAL and (
+                not inst.get("reseal_ready") or
+                inst.get("reseal_window_passed")):
+            sub_state = "，待开板"
+        label = "%s（盘口：%s%s）" % (
+            _stock_label(inst["code"], inst), book_state, sub_state)
         by_state.setdefault(display_state, []).append(label)
     period_counts = ",".join("%s:%d" % (period, _PERIOD_COUNTS.get(period, 0)) for period in PERIODS)
     first_callbacks = ",".join(sorted(_FIRST_CALLBACKS)) or "无"

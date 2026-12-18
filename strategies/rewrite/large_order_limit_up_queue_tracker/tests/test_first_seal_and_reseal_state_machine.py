@@ -1,0 +1,350 @@
+import datetime
+import importlib.util
+from pathlib import Path
+import unittest
+from unittest import mock
+
+
+SCRIPT = (
+    Path(__file__).resolve().parents[1]
+    / "QMT_LARGE_ORDER_LIMIT_UP_QUEUE_TRACKER.py"
+)
+SPEC = importlib.util.spec_from_file_location("qmt_queue_tracker_sm", SCRIPT)
+QMT = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(QMT)
+DATETIME = datetime.datetime
+
+
+def _ts_ms(hour, minute, second, millisecond=0):
+    dt = DATETIME(2026, 12, 18, hour, minute, second, millisecond * 1000)
+    return int(dt.timestamp() * 1000), dt.timestamp()
+
+
+class FakeContext:
+    def __init__(self):
+        self.subscribed = []
+        self.unsubscribed = []
+        self.full_tick_map = {}
+
+    def subscribe_quote(self, code, **kwargs):
+        self.subscribed.append((code, kwargs))
+        return 1000 + len(self.subscribed)
+
+    def unsubscribe_quote(self, subscription_id):
+        self.unsubscribed.append(subscription_id)
+        return True
+
+    def get_full_tick(self, codes):
+        return {c: self.full_tick_map[c] for c in codes if c in self.full_tick_map}
+
+
+class FirstSealAndResealStateMachineTests(unittest.TestCase):
+    def setUp(self):
+        self.context = FakeContext()
+        self.logs = []
+        self.submitted = []
+        self.clock = _ts_ms(9, 30, 0)[1]
+
+        def fake_now():
+            return self.clock
+
+        def fake_submit(inst, reason, event_key, order_info):
+            self.submitted.append((inst["code"], reason, order_info.get("order_id"), order_info.get("event_raw")))
+            inst["submit_reason"] = reason
+            inst["our_order_id"] = "ORD_%d" % len(self.submitted)
+            inst["our_order_qty"] = 1000
+            inst["our_traded_qty"] = 0
+            inst["submission_pending"] = True
+            return True
+
+        self.patches = [
+            mock.patch.object(QMT, "_C", self.context),
+            mock.patch.object(QMT, "_log", self.logs.append),
+            mock.patch.object(QMT, "ENABLE_LIVE_ORDERS", False),
+            mock.patch.object(QMT, "ACCOUNT_ID", "TEST_ACCOUNT"),
+            mock.patch.object(QMT, "_SESSION_STRATEGY_STOPPED", False),
+            mock.patch.object(QMT, "_L2ORDER_STRATEGY_ENABLED", True),
+            mock.patch.object(QMT, "_INSTANCES", {}),
+            mock.patch.object(QMT, "_CALLBACK_COUNTS", {}),
+            mock.patch.object(QMT, "_PERIOD_COUNTS", {}),
+            mock.patch.object(QMT, "_FRESHNESS_DROPS", {}),
+            mock.patch.object(QMT, "_ENTRY_DROPS", {}),
+            mock.patch.object(QMT, "_FIRST_CALLBACKS", {}),
+            mock.patch.object(QMT, "_LAST_EVENT_TIMES", {}),
+            mock.patch.object(QMT, "_LAST_RECEIVED_AT", {}),
+            mock.patch.object(QMT, "_LATENCY_STATS", {}),
+            mock.patch.object(QMT, "_LATENCY_LAST_WARN", {}),
+            mock.patch.object(QMT, "_GAP_STATS", {}),
+            mock.patch.object(QMT, "_LATEST_EVENT_EPOCH", {}),
+            mock.patch.object(QMT, "_STARTUP_EVENT_WATERMARK", {}),
+            mock.patch.object(QMT, "_FRESHNESS_LAST_LOG", {}),
+            mock.patch.object(QMT, "_L2ORDER_FRESHNESS_ENABLED", True),
+            mock.patch.object(QMT, "_now", side_effect=fake_now),
+            mock.patch.object(QMT.time, "time", side_effect=fake_now),
+            mock.patch.object(QMT, "_submit", side_effect=fake_submit),
+            mock.patch.object(QMT, "_try_subscribe_l2order", return_value=False),
+            mock.patch.object(QMT, "_try_subscribe_l2transaction_pretrigger", return_value=False),
+        ]
+        for patch in self.patches:
+            patch.start()
+
+    def tearDown(self):
+        for patch in reversed(self.patches):
+            patch.stop()
+
+    def _make_inst(self, code="600376.SH", name="首开股份", state=QMT.STATE_READY,
+                   open_price=3.80, day_low=3.74, limit_up=3.84, last_close=3.49):
+        inst = QMT._new_instance(code, 31000.0)
+        inst["name"] = name
+        inst["state"] = state
+        inst["open_price"] = open_price
+        inst["day_low"] = day_low
+        inst["limit_up"] = limit_up
+        inst["last_close"] = last_close
+        inst["l2order_stream_ready"] = True
+        QMT._INSTANCES[code] = inst
+        return inst
+
+    def _send_quote(self, code, hour, minute, second, bid, bid_vol, last=None, low=None,
+                    open_price=3.80, limit_up=3.84, last_close=3.49):
+        event_ms, now_ts = _ts_ms(hour, minute, second, 0)
+        self.clock = now_ts + 0.2
+        payload = {
+            "time": event_ms,
+            "upLimit": limit_up,
+            "downLimit": 3.14,
+            "lastClose": last_close,
+            "open": open_price,
+            "low": low if low is not None else min(open_price, bid),
+            "lastPrice": last if last is not None else bid,
+            "bidPrice": [bid],
+            "bidVol": [bid_vol],
+            "askPrice": [limit_up if bid < limit_up else 0.0],
+        }
+        QMT._handle_quote(code, "l2quote", payload)
+
+    def _send_order(self, code, hour, minute, second, ms=100, price=3.84, volume=1000000,
+                    order_id="10001"):
+        event_ms, now_ts = _ts_ms(hour, minute, second, ms)
+        self.clock = now_ts + 0.05
+        payload = {
+            "time": event_ms,
+            "price": price,
+            "volume": volume,
+            "entrustDirection": "B",
+            "entrustNo": order_id,
+        }
+        QMT._handle_l2order(code, payload)
+
+    def test_state_wait_reopen_removed(self):
+        self.assertFalse(hasattr(QMT, "STATE_WAIT_REOPEN"))
+
+    def test_unqualified_seals_reset_to_ready_and_later_seal_triggers_first_seal(self):
+        inst = self._make_inst()
+        # 09:30:08 first seal (weak peak ~7.75M < 100M)
+        self._send_quote("600376.SH", 9, 30, 8, bid=3.84, bid_vol=20180)
+        self.assertEqual(inst["state"], QMT.STATE_READY)
+        self.assertIsNotNone(inst["first_seal_window_start_seconds"])
+
+        # 09:30:14 window passed -> stays READY, locked until open
+        self._send_quote("600376.SH", 9, 30, 14, bid=3.84, bid_vol=30000)
+        self.assertEqual(inst["state"], QMT.STATE_READY)
+        self.assertTrue(inst["first_seal_window_passed"])
+
+        # Large order while locked must NOT trigger
+        self._send_order("600376.SH", 9, 30, 20, order_id="LOCKED_1")
+        self.assertEqual(self.submitted, [])
+
+        # 09:30:29 opens (duration 21s > 10s, but peak ~11.5M < 100M -> unqualified)
+        self._send_quote("600376.SH", 9, 30, 29, bid=3.80, bid_vol=4478)
+        self.assertEqual(inst["state"], QMT.STATE_READY)
+        self.assertFalse(inst["first_seal_window_passed"])
+        self.assertIsNone(inst["first_seal_window_start_seconds"])
+        self.assertEqual(inst["first_seal_reset_event"], 9 * 3600 + 30 * 60 + 29)
+
+        # 09:30:47 second weak seal -> 09:30:56 opens after 9s (< 10s)
+        self._send_quote("600376.SH", 9, 30, 47, bid=3.84, bid_vol=8697)
+        self._send_quote("600376.SH", 9, 30, 56, bid=3.80, bid_vol=1144, low=3.74)
+        self.assertEqual(inst["state"], QMT.STATE_READY)
+        self.assertFalse(inst["first_seal_window_passed"])
+
+        # 09:35:02 third seal -> should trigger first-seal buy!
+        self._send_quote("600376.SH", 9, 35, 2, bid=3.84, bid_vol=214007, low=3.74)
+        self._send_order("600376.SH", 9, 35, 3, ms=200, order_id="REAL_FIRST_SEAL")
+        self.assertEqual(len(self.submitted), 1)
+        self.assertEqual(self.submitted[0][1], "首封大单")
+        self.assertEqual(self.submitted[0][2], "REAL_FIRST_SEAL")
+
+    def test_stale_order_at_or_before_open_reset_timestamp_is_blocked(self):
+        inst = self._make_inst()
+        self._send_quote("600376.SH", 9, 30, 8, bid=3.84, bid_vol=20000)
+        self._send_quote("600376.SH", 9, 30, 14, bid=3.84, bid_vol=25000)
+        # Opens at 09:30:29.000
+        self._send_quote("600376.SH", 9, 30, 29, bid=3.80, bid_vol=1000, low=3.74)
+
+        # Order timestamp <= 09:30:29.000 must be blocked even via first_seal_before_quote
+        self._send_order("600376.SH", 9, 30, 28, ms=900, order_id="OLD_1")
+        self._send_order("600376.SH", 9, 30, 29, ms=0, order_id="OLD_2")
+        self.assertEqual(self.submitted, [])
+
+        # Order strictly after 09:30:29.000 is allowed
+        self._send_order("600376.SH", 9, 30, 29, ms=200, order_id="NEW_1")
+        self.assertEqual(len(self.submitted), 1)
+        self.assertEqual(self.submitted[0][1], "首封大单")
+        self.assertEqual(self.submitted[0][2], "NEW_1")
+
+    def test_qualified_seal_open_promotes_to_wait_reseal(self):
+        # Set day_low = open_price so opening low filter would fail for first-seal,
+        # proving reseal path does not require opening low filter.
+        inst = self._make_inst(open_price=3.80, day_low=3.80)
+        # 09:35:00 seals with 300,000 lots * 100 * 3.84 = 115.2M >= 100M
+        self._send_quote("600376.SH", 9, 35, 0, bid=3.84, bid_vol=300000, low=3.80)
+        # 09:35:15 opens (duration 15s > 10s, peak 115.2M >= 100M) -> WAIT_RESEAL
+        self._send_quote("600376.SH", 9, 35, 15, bid=3.82, bid_vol=500, low=3.80)
+        self.assertEqual(inst["state"], QMT.STATE_WAIT_RESEAL)
+        self.assertTrue(inst["reseal_ready"])
+
+        # After 3s break, reseal triggers "回封大单"
+        self._send_quote("600376.SH", 9, 35, 19, bid=3.84, bid_vol=50000, low=3.80)
+        self._send_order("600376.SH", 9, 35, 20, ms=100, order_id="RESEAL_1")
+        self.assertEqual(len(self.submitted), 1)
+        self.assertEqual(self.submitted[0][1], "回封大单")
+
+    def test_ready_zero_fill_cancel_unqualified_stays_ready_and_retries_first_seal(self):
+        inst = self._make_inst()
+        self._send_quote("600376.SH", 9, 35, 0, bid=3.84, bid_vol=50000, low=3.74)
+        self._send_order("600376.SH", 9, 35, 1, ms=100, order_id="FS_1")
+        self.assertEqual(len(self.submitted), 1)
+        self.assertEqual(self.submitted[0][1], "首封大单")
+
+        # Simulate main zero-fill cancel confirmed at 09:35:02
+        inst["cancel_confirmed"] = True
+        inst["rearm_quote_cutoff"] = 9 * 3600 + 35 * 60 + 2
+
+        # Next quote at 09:35:04 is still sealed -> rearm keeps READY & locks this seal
+        self._send_quote("600376.SH", 9, 35, 4, bid=3.84, bid_vol=60000, low=3.74)
+        self.assertEqual(inst["state"], QMT.STATE_READY)
+        self.assertTrue(inst["first_seal_window_passed"])
+        self.assertTrue(inst["first_seal_window_triggered"])
+        self.assertIsNotNone(inst["seal_started"])
+
+        # Large order on the same seal must NOT retrigger
+        self._send_order("600376.SH", 9, 35, 5, ms=100, order_id="SAME_SEAL_DUP")
+        self.assertEqual(len(self.submitted), 1)
+
+        # Opens at 09:35:08 (duration 8s < 10s, unqualified) -> stays READY, unlocks
+        self._send_quote("600376.SH", 9, 35, 8, bid=3.81, bid_vol=1000, low=3.74)
+        self.assertEqual(inst["state"], QMT.STATE_READY)
+        self.assertFalse(inst["first_seal_window_passed"])
+        self.assertFalse(inst["first_seal_window_triggered"])
+
+        # Next seal at 09:36:00 triggers "首封大单" again
+        self._send_quote("600376.SH", 9, 36, 0, bid=3.84, bid_vol=80000, low=3.74)
+        self._send_order("600376.SH", 9, 36, 1, ms=100, order_id="FS_2")
+        self.assertEqual(len(self.submitted), 2)
+        self.assertEqual(self.submitted[1][1], "首封大单")
+
+    def test_ready_zero_fill_cancel_qualified_seal_promotes_to_wait_reseal_on_open(self):
+        inst = self._make_inst()
+        # 09:35:00 sealed with >= 100M
+        self._send_quote("600376.SH", 9, 35, 0, bid=3.84, bid_vol=300000, low=3.74)
+        self._send_order("600376.SH", 9, 35, 1, ms=100, order_id="FS_Q1")
+        self.assertEqual(len(self.submitted), 1)
+
+        # Cancel confirmed at 09:35:02, rearmed at 09:35:04 while still sealed
+        inst["cancel_confirmed"] = True
+        inst["rearm_quote_cutoff"] = 9 * 3600 + 35 * 60 + 2
+        self._send_quote("600376.SH", 9, 35, 4, bid=3.84, bid_vol=310000, low=3.74)
+        self.assertEqual(inst["state"], QMT.STATE_READY)
+        self.assertIsNotNone(inst["seal_started"])
+        self.assertGreaterEqual(inst["seal_peak"], QMT.RESEAL_MIN_PEAK_AMOUNT)
+
+        # Opens at 09:35:15 (duration 15s > 10s, peak >= 100M) -> promotes to WAIT_RESEAL!
+        self._send_quote("600376.SH", 9, 35, 15, bid=3.82, bid_vol=2000, low=3.74)
+        self.assertEqual(inst["state"], QMT.STATE_WAIT_RESEAL)
+        self.assertTrue(inst["reseal_ready"])
+
+    def test_auction_and_intraday_start_limit_up_go_directly_to_wait_reseal_and_unlock_on_open(self):
+        # Case A: Auction already limit-up
+        inst_a = self._make_inst(code="002583.SZ", name="海能达", state=QMT.STATE_WAIT_INITIAL,
+                                 open_price=None, day_low=None, limit_up=10.0, last_close=9.09)
+        auc_ms, auc_ts = _ts_ms(9, 25, 2, 0)
+        self.clock = auc_ts + 0.2
+        self.context.full_tick_map["002583.SZ"] = {
+            "time": auc_ms,
+            "stime": "092502",
+            "upLimit": 10.0,
+            "lastClose": 9.09,
+            "bidPrice": [10.0],
+            "bidVol": [50000],
+            "lastPrice": 10.0,
+        }
+        QMT._initial_quote(self.context, inst_a)
+        self.assertEqual(inst_a["state"], QMT.STATE_WAIT_RESEAL)
+        self.assertFalse(inst_a["reseal_ready"])
+
+        # While still limit-up, orders must NOT trigger
+        self._send_quote("002583.SZ", 9, 30, 5, bid=10.0, bid_vol=50000, open_price=10.0, limit_up=10.0, last_close=9.09)
+        self._send_order("002583.SZ", 9, 30, 6, price=10.0, volume=1000000, order_id="AUC_LOCKED")
+        self.assertEqual(self.submitted, [])
+
+        # Opens after only 5s (< 10s, peak < 100M) -> directly unlocks reseal_ready=True!
+        self._send_quote("002583.SZ", 9, 30, 10, bid=9.95, bid_vol=500, open_price=10.0, limit_up=10.0, last_close=9.09)
+        self.assertEqual(inst_a["state"], QMT.STATE_WAIT_RESEAL)
+        self.assertTrue(inst_a["reseal_ready"])
+
+        # Reseals after 3s open -> triggers "回封大单"
+        self._send_quote("002583.SZ", 9, 30, 14, bid=10.0, bid_vol=20000, open_price=10.0, limit_up=10.0, last_close=9.09)
+        self._send_order("002583.SZ", 9, 30, 15, price=10.0, volume=1000000, order_id="AUC_RESEAL")
+        self.assertEqual(len(self.submitted), 1)
+        self.assertEqual(self.submitted[0][1], "回封大单")
+
+        # Case B: Intraday start already at limit-up
+        inst_b = self._make_inst(code="002617.SZ", name="露笑科技", state=QMT.STATE_WAIT_INITIAL,
+                                 open_price=5.70, day_low=5.70, limit_up=5.70, last_close=5.18)
+        self._send_quote("002617.SZ", 9, 51, 9, bid=5.70, bid_vol=10000, open_price=5.70, limit_up=5.70, last_close=5.18)
+        self.assertEqual(inst_b["state"], QMT.STATE_WAIT_RESEAL)
+        self.assertFalse(inst_b["reseal_ready"])
+
+        # Opens 4s later -> directly unlocks reseal_ready=True
+        self._send_quote("002617.SZ", 9, 51, 13, bid=5.68, bid_vol=500, open_price=5.70, limit_up=5.70, last_close=5.18)
+        self.assertEqual(inst_b["state"], QMT.STATE_WAIT_RESEAL)
+        self.assertTrue(inst_b["reseal_ready"])
+
+    def test_wait_reseal_zero_fill_cancel_stays_wait_reseal_and_unlocks_on_open(self):
+        inst = self._make_inst(state=QMT.STATE_WAIT_RESEAL)
+        inst["reseal_ready"] = True
+        inst["break_started"] = _ts_ms(9, 56, 53)[1]
+        inst["reseal_break_event"] = 9 * 3600 + 56 * 60 + 53
+
+        # Reseal trigger at 09:57:12
+        self._send_quote("600376.SH", 9, 57, 11, bid=3.84, bid_vol=30000, low=3.74)
+        self._send_order("600376.SH", 9, 57, 12, ms=100, order_id="RS_1")
+        self.assertEqual(len(self.submitted), 1)
+        self.assertEqual(self.submitted[0][1], "回封大单")
+
+        # Cancel confirmed at 09:57:12.5 -> rearm at 09:57:14 while still sealed
+        inst["cancel_confirmed"] = True
+        inst["rearm_quote_cutoff"] = 9 * 3600 + 57 * 60 + 12.5
+        self._send_quote("600376.SH", 9, 57, 14, bid=3.84, bid_vol=100000, low=3.74)
+        self.assertEqual(inst["state"], QMT.STATE_WAIT_RESEAL)
+        self.assertFalse(inst["reseal_ready"])
+
+        # Still sealed -> cannot retrigger
+        self._send_order("600376.SH", 9, 57, 15, ms=100, order_id="RS_BLOCKED")
+        self.assertEqual(len(self.submitted), 1)
+
+        # Opens at 09:58:02 -> re-activates reseal_ready=True
+        self._send_quote("600376.SH", 9, 58, 2, bid=3.82, bid_vol=1946, low=3.74)
+        self.assertEqual(inst["state"], QMT.STATE_WAIT_RESEAL)
+        self.assertTrue(inst["reseal_ready"])
+
+        # Reseals after 3s at 09:58:14 -> triggers second "回封大单"
+        self._send_quote("600376.SH", 9, 58, 14, bid=3.84, bid_vol=12108, low=3.74)
+        self._send_order("600376.SH", 9, 58, 15, ms=100, order_id="RS_2")
+        self.assertEqual(len(self.submitted), 2)
+        self.assertEqual(self.submitted[1][1], "回封大单")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,5 +1,17 @@
 # 变更记录
 
+## 2026-12-18（队列跟踪版移除 `WAIT_REOPEN`，合格封板前统一走首封大单逻辑）
+
+- 运行证据：`1218.log` 中 `600376.SH 首开股份` 在 `09:30:08` 首次触板（处于 `09:30:30` 策略启用前）超时进入 `WAIT_REOPEN`，随后 `09:30:29` 开板因封单峰值未达 1 亿不合格、`09:30:47–09:30:56` 封板仅 9 秒不合格，但因 `WAIT_REOPEN` 无法退回 `READY`，导致 `09:35:02` 放量封板处于“既不能首封、也不能回封”的真空态未下单。
+- 修改文件：`large_order_limit_up_queue_tracker/QMT_LARGE_ORDER_LIMIT_UP_QUEUE_TRACKER.py`、`large_order_limit_up_queue_tracker/DESIGN.md`、`large_order_limit_up_queue_tracker/README.md`、`large_order_limit_up_queue_tracker/tests/test_first_seal_and_reseal_state_machine.py`。
+- 行为变化（仅队列跟踪版，按人工确认的 3 条规则）：
+  - 彻底移除 `STATE_WAIT_REOPEN` 及 `retry_reseal_unqualified`；主状态收敛为 `WAIT_INITIAL_QUOTE → READY → WAIT_RESEAL → DONE`（以及 `READY → DONE`、`SKIPPED_NEGATIVE_RETURN`）。
+  - `READY` 阶段首封 4 秒窗口超时后不再转出，而是留在 `READY` 锁定本轮封板直至确认开板；若本轮封板未合格（`<=10s` 或峰值 `<1亿`），确认开板即清空首封窗口并记录 `first_seal_reset_event`（防旧单时间戳），后续继续走首封大单逻辑；仅当合格封板开板才晋升 `WAIT_RESEAL`。
+  - `READY` 阶段主单零成交撤单后留在 `READY`、锁定本轮封板并保留 `seal_started`/`seal_peak`，待开板时按是否合格结算（合格晋升 `WAIT_RESEAL`，否则留在 `READY` 解锁下一轮首封）。
+  - 竞价已封板或盘中启动时已在涨停价的标的直接进入 `WAIT_RESEAL`（初始 `reseal_ready=False`，锁住当前板），收到确认开板行情即激活 `reseal_ready=True` 并计满 3 秒开板后打回封；`WAIT_RESEAL` 零成交撤单同样留在 `WAIT_RESEAL` 等确认开板重新激活。
+  - `_quote_entry_gate` 保证待开板锁态下开板行情不被误丢弃，10 分钟汇总附带 `，待开板重置` / `，待开板` 子状态提示。
+- 验证结果：GBK 严格解码、`py_compile` 编译、`unittest` 13 项测试（8 项新增状态机测试 + 5 项原有排空重订测试）全部通过；未触及阈值、账户或下单通道，仅修改 `large_order_limit_up_queue_tracker`，未同步到 QMT 部署目录。
+
 ## 2026-12-16（新增全新重构版 Juejin 卖出策略 V2）
 
 - 背景：审查原 `juejin_sell_strategy/QMT_JUEJIN_SELL.py` 后，按需求在独立目录 `juejin_sell_v2/` 从零重构全新卖出模型，不覆盖原策略。
