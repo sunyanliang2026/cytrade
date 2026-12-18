@@ -61,6 +61,7 @@ RESEAL_MIN_SEAL_SECONDS = 10.0
 RESEAL_MIN_PEAK_AMOUNT = 100000000.0
 RESEAL_BREAK_SECONDS = 3.0
 FIRST_SEAL_TRIGGER_WINDOW_SECONDS = 4.0
+FIRST_SEAL_LOW_FILTER_MIN_OPEN_GAIN = 0.04
 RESEAL_TRIGGER_WINDOW_SECONDS = 4.0
 QUEUE_FOLLOW_VERIFY_ORDER_MIN_AMOUNT = 1000000.0
 QUEUE_FOLLOW_VERIFY_MIN_TOTAL_AMOUNT = 10000000.0
@@ -1228,8 +1229,14 @@ def _is_large_order_trigger(volume, amount):
 
 def _opening_low_filter_met(inst):
     opening = _safe_float(inst.get("open_price"))
+    if not opening:
+        return False
+    last_close = _safe_float(inst.get("last_close"))
+    if last_close and last_close > 0:
+        if opening < last_close * (1.0 + FIRST_SEAL_LOW_FILTER_MIN_OPEN_GAIN) - 1e-9:
+            return True
     day_low = _safe_float(inst.get("day_low"))
-    return bool(opening and day_low is not None and day_low < opening * 0.985)
+    return bool(day_low is not None and day_low < opening * 0.985)
 
 
 def _enter_wait_reseal_wait_open(inst, reason):

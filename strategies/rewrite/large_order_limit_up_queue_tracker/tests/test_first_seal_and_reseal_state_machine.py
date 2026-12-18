@@ -345,6 +345,37 @@ class FirstSealAndResealStateMachineTests(unittest.TestCase):
         self.assertEqual(len(self.submitted), 2)
         self.assertEqual(self.submitted[1][1], "回封大单")
 
+    def test_opening_low_filter_bypassed_when_open_gain_below_4pct(self):
+        # Open gain +3.90% (< 4%) without pullback -> passes
+        inst_low_open = self._make_inst(
+            code="600100.SH", open_price=10.39, day_low=10.39, limit_up=11.00, last_close=10.00)
+        self.assertTrue(QMT._opening_low_filter_met(inst_low_open))
+
+        # End-to-end first-seal triggers immediately even when day_low == open_price
+        self._send_quote("600100.SH", 9, 35, 0, bid=11.00, bid_vol=50000,
+                         open_price=10.39, low=10.39, limit_up=11.00, last_close=10.00)
+        self._send_order("600100.SH", 9, 35, 1, ms=100, price=11.00, volume=1000000, order_id="LOW_OPEN_FS")
+        self.assertEqual(len(self.submitted), 1)
+        self.assertEqual(self.submitted[0][1], "首封大单")
+
+        # Exactly +4.00% (including binary float edge 2.50 * 1.04 = 2.6000000000000001) still requires pullback
+        inst_exact_4_a = self._make_inst(
+            code="600101.SH", open_price=10.40, day_low=10.40, limit_up=11.00, last_close=10.00)
+        self.assertFalse(QMT._opening_low_filter_met(inst_exact_4_a))
+        inst_exact_4_b = self._make_inst(
+            code="600102.SH", open_price=2.60, day_low=2.60, limit_up=2.75, last_close=2.50)
+        self.assertFalse(QMT._opening_low_filter_met(inst_exact_4_b))
+
+        # >= +4.00% with day_low < open * 0.985 passes
+        inst_exact_4_pullback = self._make_inst(
+            code="600103.SH", open_price=10.40, day_low=10.20, limit_up=11.00, last_close=10.00)
+        self.assertTrue(QMT._opening_low_filter_met(inst_exact_4_pullback))
+
+        # Missing last_close falls back conservatively to day_low < open * 0.985
+        inst_no_close = self._make_inst(
+            code="600104.SH", open_price=10.10, day_low=10.10, limit_up=11.00, last_close=None)
+        self.assertFalse(QMT._opening_low_filter_met(inst_no_close))
+
 
 if __name__ == "__main__":
     unittest.main()

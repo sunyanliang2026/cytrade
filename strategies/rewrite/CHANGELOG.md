@@ -10,7 +10,8 @@
   - `READY` 阶段主单零成交撤单后留在 `READY`、锁定本轮封板并保留 `seal_started`/`seal_peak`，待开板时按是否合格结算（合格晋升 `WAIT_RESEAL`，否则留在 `READY` 解锁下一轮首封）。
   - 竞价已封板或盘中启动时已在涨停价的标的直接进入 `WAIT_RESEAL`（初始 `reseal_ready=False`，锁住当前板），收到确认开板行情即激活 `reseal_ready=True` 并计满 3 秒开板后打回封；`WAIT_RESEAL` 零成交撤单同样留在 `WAIT_RESEAL` 等确认开板重新激活。
   - `_quote_entry_gate` 保证待开板锁态下开板行情不被误丢弃，10 分钟汇总附带 `，待开板重置` / `，待开板` 子状态提示。
-- 验证结果：GBK 严格解码、`py_compile` 编译、`unittest` 13 项测试（8 项新增状态机测试 + 5 项原有排空重订测试）全部通过；未触及阈值、账户或下单通道，仅修改 `large_order_limit_up_queue_tracker`，未同步到 QMT 部署目录。
+  - 调整首封开盘回踩过滤 `_opening_low_filter_met`：新增 `FIRST_SEAL_LOW_FILTER_MIN_OPEN_GAIN = 0.04`，当开盘涨幅严格小于 `+4%`（相对昨收）时免除 `day_low < open * 0.985` 限制；开盘涨幅 `>= +4%`（含浮点精度保护）或缺少昨收时继续要求 `day_low < open * 0.985`。
+- 验证结果：GBK 严格解码、`py_compile` 编译、`unittest` 14 项测试（9 项状态机与首封过滤测试 + 5 项排空重订测试）全部通过；未触及账户或下单通道，仅修改 `large_order_limit_up_queue_tracker`，未同步到 QMT 部署目录。
 
 ## 2026-12-16（新增全新重构版 Juejin 卖出策略 V2）
 
