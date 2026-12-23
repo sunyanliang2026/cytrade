@@ -288,23 +288,25 @@ class FirstSealAndResealStateMachineTests(unittest.TestCase):
         self._send_order("002583.SZ", 9, 30, 6, price=10.0, volume=1000000, order_id="AUC_LOCKED")
         self.assertEqual(self.submitted, [])
 
-        # Opens after only 5s (< 10s, peak < 100M) -> directly unlocks reseal_ready=True!
+        # Opens after only 5s (< 10s, peak < 100M) -> directly unlocks reseal_ready=True with >20s first-reseal guard
         self._send_quote("002583.SZ", 9, 30, 10, bid=9.95, bid_vol=500, open_price=10.0, limit_up=10.0, last_close=9.09)
         self.assertEqual(inst_a["state"], QMT.STATE_WAIT_RESEAL)
         self.assertTrue(inst_a["reseal_ready"])
+        self.assertTrue(inst_a["limit_up_open_first_reseal_pending"])
 
-        # Reseals after 3s open -> triggers "回封大单"
-        self._send_quote("002583.SZ", 9, 30, 14, bid=10.0, bid_vol=20000, open_price=10.0, limit_up=10.0, last_close=9.09)
-        self._send_order("002583.SZ", 9, 30, 15, price=10.0, volume=1000000, order_id="AUC_RESEAL")
+        # Reseals after >20s open (09:30:31 - 09:30:10 = 21s > 20s) -> triggers "回封大单"
+        self._send_quote("002583.SZ", 9, 30, 31, bid=10.0, bid_vol=20000, open_price=10.0, limit_up=10.0, last_close=9.09)
+        self._send_order("002583.SZ", 9, 30, 32, price=10.0, volume=1000000, order_id="AUC_RESEAL")
         self.assertEqual(len(self.submitted), 1)
         self.assertEqual(self.submitted[0][1], "回封大单")
 
-        # Case B: Intraday start already at limit-up
+        # Case B: Intraday start already at limit-up (with open_price == limit_up)
         inst_b = self._make_inst(code="002617.SZ", name="露笑科技", state=QMT.STATE_WAIT_INITIAL,
                                  open_price=5.70, day_low=5.70, limit_up=5.70, last_close=5.18)
         self._send_quote("002617.SZ", 9, 51, 9, bid=5.70, bid_vol=10000, open_price=5.70, limit_up=5.70, last_close=5.18)
         self.assertEqual(inst_b["state"], QMT.STATE_WAIT_RESEAL)
         self.assertFalse(inst_b["reseal_ready"])
+        self.assertTrue(inst_b["limit_up_open_first_reseal_pending"])
 
         # Opens 4s later -> directly unlocks reseal_ready=True
         self._send_quote("002617.SZ", 9, 51, 13, bid=5.68, bid_vol=500, open_price=5.70, limit_up=5.70, last_close=5.18)
@@ -375,6 +377,134 @@ class FirstSealAndResealStateMachineTests(unittest.TestCase):
         inst_no_close = self._make_inst(
             code="600104.SH", open_price=10.10, day_low=10.10, limit_up=11.00, last_close=None)
         self.assertFalse(QMT._opening_low_filter_met(inst_no_close))
+
+    def test_limit_up_open_first_reseal_blocks_18s_seal_sneak_and_restores_3s_on_second_open(self):
+        inst = self._make_inst(code="002583.SZ", name="海能达", state=QMT.STATE_WAIT_INITIAL,
+                               open_price=10.0, day_low=10.0, limit_up=10.0, last_close=9.09)
+        # Starts sealed at limit-up with open_price == limit_up -> 20s first-reseal guard armed
+        self._send_quote("002583.SZ", 9, 30, 5, bid=10.0, bid_vol=50000,
+                         open_price=10.0, limit_up=10.0, last_close=9.09)
+        self.assertEqual(inst["state"], QMT.STATE_WAIT_RESEAL)
+        self.assertTrue(inst["limit_up_open_first_reseal_pending"])
+
+        # First open at 09:31:00
+        self._send_quote("002583.SZ", 9, 31, 0, bid=9.95, bid_vol=500,
+                         open_price=10.0, limit_up=10.0, last_close=9.09)
+        self.assertTrue(inst["reseal_ready"])
+
+        # Reseals at 09:31:18 (18s <= 20s); order at 09:31:21 (within 4s window, 21s after open)
+        # MUST be blocked because seal_start - break_event = 18s <= 20s!
+        self._send_quote("002583.SZ", 9, 31, 18, bid=10.0, bid_vol=20000,
+                         open_price=10.0, limit_up=10.0, last_close=9.09)
+        self._send_order("002583.SZ", 9, 31, 21, ms=100, price=10.0, volume=1000000, order_id="SNEAK_21S")
+        self.assertEqual(self.submitted, [])
+
+        # Second open at 09:31:25 -> clears 20s guard and restores default 3s
+        self._send_quote("002583.SZ", 9, 31, 25, bid=9.96, bid_vol=800,
+                         open_price=10.0, limit_up=10.0, last_close=9.09)
+        self.assertFalse(inst["limit_up_open_first_reseal_pending"])
+
+        # Reseals after only 4s (>= 3s) at 09:31:29 -> triggers "回封大单"
+        self._send_quote("002583.SZ", 9, 31, 29, bid=10.0, bid_vol=25000,
+                         open_price=10.0, limit_up=10.0, last_close=9.09)
+        self._send_order("002583.SZ", 9, 31, 30, ms=100, price=10.0, volume=1000000, order_id="SECOND_OPEN_3S")
+        self.assertEqual(len(self.submitted), 1)
+        self.assertEqual(self.submitted[0][1], "回封大单")
+        self.assertEqual(self.submitted[0][2], "SECOND_OPEN_3S")
+
+    def test_limit_up_open_first_reseal_pre_quote_order_requires_strictly_over_20s(self):
+        inst = self._make_inst(code="002584.SZ", name="测试一字", state=QMT.STATE_WAIT_INITIAL,
+                               open_price=10.0, day_low=10.0, limit_up=10.0, last_close=9.09)
+        self._send_quote("002584.SZ", 9, 30, 5, bid=10.0, bid_vol=50000,
+                         open_price=10.0, limit_up=10.0, last_close=9.09)
+        # First open at 09:31:00.000
+        self._send_quote("002584.SZ", 9, 31, 0, bid=9.95, bid_vol=500,
+                         open_price=10.0, limit_up=10.0, last_close=9.09)
+
+        # Pre-quote order at 19.9s -> blocked
+        self._send_order("002584.SZ", 9, 31, 19, ms=900, price=10.0, volume=1000000, order_id="PRE_19_9")
+        # Pre-quote order at exactly 20.000s -> blocked (strictly > 20s)
+        self._send_order("002584.SZ", 9, 31, 20, ms=0, price=10.0, volume=1000000, order_id="PRE_20_0")
+        self.assertEqual(self.submitted, [])
+
+        # Pre-quote order at 20.100s (> 20s) -> triggers "回封大单"
+        self._send_order("002584.SZ", 9, 31, 20, ms=100, price=10.0, volume=1000000, order_id="PRE_20_1")
+        self.assertEqual(len(self.submitted), 1)
+        self.assertEqual(self.submitted[0][1], "回封大单")
+        self.assertEqual(self.submitted[0][2], "PRE_20_1")
+
+    def test_limit_up_open_first_reseal_exact_20s_seal_blocked_and_cancel_restores_3s(self):
+        # Exact 20.0s seal blocked
+        inst_a = self._make_inst(code="002585.SZ", name="测试精确20", state=QMT.STATE_WAIT_INITIAL,
+                                 open_price=10.0, day_low=10.0, limit_up=10.0, last_close=9.09)
+        self._send_quote("002585.SZ", 9, 30, 5, bid=10.0, bid_vol=50000,
+                         open_price=10.0, limit_up=10.0, last_close=9.09)
+        self._send_quote("002585.SZ", 9, 31, 0, bid=9.95, bid_vol=500,
+                         open_price=10.0, limit_up=10.0, last_close=9.09)
+        self._send_quote("002585.SZ", 9, 31, 20, bid=10.0, bid_vol=20000,
+                         open_price=10.0, limit_up=10.0, last_close=9.09)
+        self._send_order("002585.SZ", 9, 31, 21, ms=100, price=10.0, volume=1000000, order_id="EXACT_20_SEAL")
+        self.assertEqual(self.submitted, [])
+
+        # 21s seal triggers; zero-fill cancel clears 20s guard so next open uses 3s
+        inst_b = self._make_inst(code="002586.SZ", name="测试撤单恢复3s", state=QMT.STATE_WAIT_INITIAL,
+                                 open_price=10.0, day_low=10.0, limit_up=10.0, last_close=9.09)
+        self._send_quote("002586.SZ", 9, 30, 5, bid=10.0, bid_vol=50000,
+                         open_price=10.0, limit_up=10.0, last_close=9.09)
+        self._send_quote("002586.SZ", 9, 31, 0, bid=9.95, bid_vol=500,
+                         open_price=10.0, limit_up=10.0, last_close=9.09)
+        self._send_quote("002586.SZ", 9, 31, 21, bid=10.0, bid_vol=20000,
+                         open_price=10.0, limit_up=10.0, last_close=9.09)
+        self._send_order("002586.SZ", 9, 31, 22, ms=100, price=10.0, volume=1000000, order_id="SEAL_21S")
+        self.assertEqual(len(self.submitted), 1)
+
+        inst_b["cancel_confirmed"] = True
+        inst_b["rearm_quote_cutoff"] = 9 * 3600 + 31 * 60 + 23
+        self._send_quote("002586.SZ", 9, 31, 25, bid=10.0, bid_vol=30000,
+                         open_price=10.0, limit_up=10.0, last_close=9.09)
+        self.assertFalse(inst_b["limit_up_open_first_reseal_pending"])
+        self._send_quote("002586.SZ", 9, 31, 30, bid=9.95, bid_vol=500,
+                         open_price=10.0, limit_up=10.0, last_close=9.09)
+        self._send_quote("002586.SZ", 9, 31, 34, bid=10.0, bid_vol=30000,
+                         open_price=10.0, limit_up=10.0, last_close=9.09)
+        self._send_order("002586.SZ", 9, 31, 35, ms=100, price=10.0, volume=1000000, order_id="RETRY_4S")
+        self.assertEqual(len(self.submitted), 2)
+        self.assertEqual(self.submitted[1][2], "RETRY_4S")
+
+    def test_non_limit_up_open_intraday_start_uses_3s_and_unsealed_limit_up_open_stays_ready(self):
+        # Non-limit-up open (5.40 < 5.70) starting intraday at limit-up -> default 3s
+        inst_a = self._make_inst(code="002618.SZ", name="平开涨停启动", state=QMT.STATE_WAIT_INITIAL,
+                                 open_price=5.40, day_low=5.40, limit_up=5.70, last_close=5.18)
+        self._send_quote("002618.SZ", 9, 51, 9, bid=5.70, bid_vol=10000,
+                         open_price=5.40, limit_up=5.70, last_close=5.18)
+        self.assertEqual(inst_a["state"], QMT.STATE_WAIT_RESEAL)
+        self.assertFalse(inst_a["limit_up_open_first_reseal_pending"])
+        self._send_quote("002618.SZ", 9, 51, 13, bid=5.68, bid_vol=500,
+                         open_price=5.40, limit_up=5.70, last_close=5.18)
+        self._send_quote("002618.SZ", 9, 51, 17, bid=5.70, bid_vol=20000,
+                         open_price=5.40, limit_up=5.70, last_close=5.18)
+        self._send_order("002618.SZ", 9, 51, 18, ms=100, price=5.70, volume=1000000, order_id="NON_LU_OPEN_4S")
+        self.assertEqual(len(self.submitted), 1)
+        self.assertEqual(self.submitted[0][1], "回封大单")
+
+        # Limit-up open (open == limit_up) but unsealed at 09:25 -> stays READY (first-seal path)
+        inst_b = self._make_inst(code="002619.SZ", name="涨停开未封", state=QMT.STATE_WAIT_INITIAL,
+                                 open_price=None, day_low=None, limit_up=10.0, last_close=9.09)
+        auc_ms, auc_ts = _ts_ms(9, 25, 2, 0)
+        self.clock = auc_ts + 0.2
+        self.context.full_tick_map["002619.SZ"] = {
+            "time": auc_ms,
+            "stime": "092502",
+            "upLimit": 10.0,
+            "lastClose": 9.09,
+            "open": 10.0,
+            "bidPrice": [9.98],
+            "bidVol": [500],
+            "lastPrice": 10.0,
+        }
+        QMT._initial_quote(self.context, inst_b)
+        self.assertEqual(inst_b["state"], QMT.STATE_READY)
+        self.assertFalse(inst_b["limit_up_open_first_reseal_pending"])
 
 
 if __name__ == "__main__":

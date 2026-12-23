@@ -1,5 +1,16 @@
 # 变更记录
 
+## 2026-12-23（队列跟踪版涨停价开盘首次回封增加开板 >20 秒限制）
+
+- 背景：涨停价开盘（一字封板）标的开盘后若仅短暂开板数秒即回封，换手往往不充分，易再炸板；按人工确认方案，仅对跟踪版增加涨停价开盘首次回封的开板时长门槛。
+- 修改文件：`large_order_limit_up_queue_tracker/QMT_LARGE_ORDER_LIMIT_UP_QUEUE_TRACKER.py`、`large_order_limit_up_queue_tracker/DESIGN.md`、`large_order_limit_up_queue_tracker/README.md`、`large_order_limit_up_queue_tracker/tests/test_first_seal_and_reseal_state_machine.py`。
+- 行为变化（仅队列跟踪版）：
+  - 新增常量 `LIMIT_UP_OPEN_FIRST_RESEAL_BREAK_SECONDS = 20.0` 及实例状态 `limit_up_open_first_reseal_pending`。
+  - 当标的因 09:25 竞价已封板或启动首条已在涨停价且 `open_price == limit_up` 直接进入 `WAIT_RESEAL` 时，置 `limit_up_open_first_reseal_pending = True`；涨停价开盘但 09:25 未封住的标的仍维持 `READY` 首封路径，非涨停价开盘启动的标的保持 3 秒不变。
+  - 新增 `_reseal_break_duration_met`：在 `limit_up_open_first_reseal_pending` 生效期间，盘口已确认回封按 `reseal_window_start_seconds - reseal_break_event > 20s` 判定（防不足 20 秒封回后借 4 秒窗口偷跑），未封板抢单按 `order_event_seconds - reseal_break_event > 20s` 判定（含 `1e-6` 浮点精度保护）。
+  - 发生第二次开板（`open_transition=True`）或主单零成交撤单重武装后，清除 `limit_up_open_first_reseal_pending`，恢复默认 3 秒开板时长；日志 `[RESEAL_READY_ON_OPEN]` 附带 `min_break_s`，`[RESEAL_WINDOW_RESET_ON_OPEN]` 附带 `first_reseal_20s_cleared=true`。
+- 验证结果：GBK 严格解码、`py_compile` 编译、`unittest` 18 项测试全部通过；未触及账户或下单通道，仅修改 `large_order_limit_up_queue_tracker`，未同步到 QMT 部署目录。
+
 ## 2026-12-18（队列跟踪版移除 `WAIT_REOPEN`，合格封板前统一走首封大单逻辑）
 
 - 运行证据：`1218.log` 中 `600376.SH 首开股份` 在 `09:30:08` 首次触板（处于 `09:30:30` 策略启用前）超时进入 `WAIT_REOPEN`，随后 `09:30:29` 开板因封单峰值未达 1 亿不合格、`09:30:47–09:30:56` 封板仅 9 秒不合格，但因 `WAIT_REOPEN` 无法退回 `READY`，导致 `09:35:02` 放量封板处于“既不能首封、也不能回封”的真空态未下单。
