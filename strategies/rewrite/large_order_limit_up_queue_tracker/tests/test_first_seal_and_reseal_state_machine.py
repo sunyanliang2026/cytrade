@@ -136,6 +136,19 @@ class FirstSealAndResealStateMachineTests(unittest.TestCase):
         }
         QMT._handle_l2order(code, payload)
 
+    def _send_confirmed_trigger(self, code, hour, minute, second, ms=100, price=3.84,
+                                volume=1000000, order_id="10001"):
+        self._send_order(code, hour, minute, second, ms=ms, price=price,
+                         volume=volume, order_id=order_id + "_LEAD")
+        confirm_vol = int((1600000.0 / price) // 100 + 1) * 100
+        total_ms = ms + 200
+        c_sec = second + total_ms // 1000
+        c_ms = total_ms % 1000
+        c_min = minute + c_sec // 60
+        c_sec = c_sec % 60
+        self._send_order(code, hour, c_min, c_sec, ms=c_ms, price=price,
+                         volume=confirm_vol, order_id=order_id)
+
     def test_state_wait_reopen_removed(self):
         self.assertFalse(hasattr(QMT, "STATE_WAIT_REOPEN"))
 
@@ -152,7 +165,7 @@ class FirstSealAndResealStateMachineTests(unittest.TestCase):
         self.assertTrue(inst["first_seal_window_passed"])
 
         # Large order while locked must NOT trigger
-        self._send_order("600376.SH", 9, 30, 20, order_id="LOCKED_1")
+        self._send_confirmed_trigger("600376.SH", 9, 30, 20, order_id="LOCKED_1")
         self.assertEqual(self.submitted, [])
 
         # 09:30:29 opens (duration 21s > 10s, but peak ~11.5M < 100M -> unqualified)
@@ -170,7 +183,7 @@ class FirstSealAndResealStateMachineTests(unittest.TestCase):
 
         # 09:35:02 third seal -> should trigger first-seal buy!
         self._send_quote("600376.SH", 9, 35, 2, bid=3.84, bid_vol=214007, low=3.74)
-        self._send_order("600376.SH", 9, 35, 3, ms=200, order_id="REAL_FIRST_SEAL")
+        self._send_confirmed_trigger("600376.SH", 9, 35, 3, ms=200, order_id="REAL_FIRST_SEAL")
         self.assertEqual(len(self.submitted), 1)
         self.assertEqual(self.submitted[0][1], "首封大单")
         self.assertEqual(self.submitted[0][2], "REAL_FIRST_SEAL")
@@ -188,7 +201,7 @@ class FirstSealAndResealStateMachineTests(unittest.TestCase):
         self.assertEqual(self.submitted, [])
 
         # Order strictly after 09:30:29.000 is allowed
-        self._send_order("600376.SH", 9, 30, 29, ms=200, order_id="NEW_1")
+        self._send_confirmed_trigger("600376.SH", 9, 30, 29, ms=200, order_id="NEW_1")
         self.assertEqual(len(self.submitted), 1)
         self.assertEqual(self.submitted[0][1], "首封大单")
         self.assertEqual(self.submitted[0][2], "NEW_1")
@@ -206,14 +219,14 @@ class FirstSealAndResealStateMachineTests(unittest.TestCase):
 
         # After 3s break, reseal triggers "回封大单"
         self._send_quote("600376.SH", 9, 35, 19, bid=3.84, bid_vol=50000, low=3.80)
-        self._send_order("600376.SH", 9, 35, 20, ms=100, order_id="RESEAL_1")
+        self._send_confirmed_trigger("600376.SH", 9, 35, 20, ms=100, order_id="RESEAL_1")
         self.assertEqual(len(self.submitted), 1)
         self.assertEqual(self.submitted[0][1], "回封大单")
 
     def test_ready_zero_fill_cancel_unqualified_stays_ready_and_retries_first_seal(self):
         inst = self._make_inst()
         self._send_quote("600376.SH", 9, 35, 0, bid=3.84, bid_vol=50000, low=3.74)
-        self._send_order("600376.SH", 9, 35, 1, ms=100, order_id="FS_1")
+        self._send_confirmed_trigger("600376.SH", 9, 35, 1, ms=100, order_id="FS_1")
         self.assertEqual(len(self.submitted), 1)
         self.assertEqual(self.submitted[0][1], "首封大单")
 
@@ -229,7 +242,7 @@ class FirstSealAndResealStateMachineTests(unittest.TestCase):
         self.assertIsNotNone(inst["seal_started"])
 
         # Large order on the same seal must NOT retrigger
-        self._send_order("600376.SH", 9, 35, 5, ms=100, order_id="SAME_SEAL_DUP")
+        self._send_confirmed_trigger("600376.SH", 9, 35, 5, ms=100, order_id="SAME_SEAL_DUP")
         self.assertEqual(len(self.submitted), 1)
 
         # Opens at 09:35:08 (duration 8s < 10s, unqualified) -> stays READY, unlocks
@@ -240,7 +253,7 @@ class FirstSealAndResealStateMachineTests(unittest.TestCase):
 
         # Next seal at 09:36:00 triggers "首封大单" again
         self._send_quote("600376.SH", 9, 36, 0, bid=3.84, bid_vol=80000, low=3.74)
-        self._send_order("600376.SH", 9, 36, 1, ms=100, order_id="FS_2")
+        self._send_confirmed_trigger("600376.SH", 9, 36, 1, ms=100, order_id="FS_2")
         self.assertEqual(len(self.submitted), 2)
         self.assertEqual(self.submitted[1][1], "首封大单")
 
@@ -248,7 +261,7 @@ class FirstSealAndResealStateMachineTests(unittest.TestCase):
         inst = self._make_inst()
         # 09:35:00 sealed with >= 100M
         self._send_quote("600376.SH", 9, 35, 0, bid=3.84, bid_vol=300000, low=3.74)
-        self._send_order("600376.SH", 9, 35, 1, ms=100, order_id="FS_Q1")
+        self._send_confirmed_trigger("600376.SH", 9, 35, 1, ms=100, order_id="FS_Q1")
         self.assertEqual(len(self.submitted), 1)
 
         # Cancel confirmed at 09:35:02, rearmed at 09:35:04 while still sealed
@@ -285,7 +298,7 @@ class FirstSealAndResealStateMachineTests(unittest.TestCase):
 
         # While still limit-up, orders must NOT trigger
         self._send_quote("002583.SZ", 9, 30, 5, bid=10.0, bid_vol=50000, open_price=10.0, limit_up=10.0, last_close=9.09)
-        self._send_order("002583.SZ", 9, 30, 6, price=10.0, volume=1000000, order_id="AUC_LOCKED")
+        self._send_confirmed_trigger("002583.SZ", 9, 30, 6, price=10.0, volume=1000000, order_id="AUC_LOCKED")
         self.assertEqual(self.submitted, [])
 
         # Opens after only 5s (< 10s, peak < 100M) -> directly unlocks reseal_ready=True with >20s first-reseal guard
@@ -296,7 +309,7 @@ class FirstSealAndResealStateMachineTests(unittest.TestCase):
 
         # Reseals after >20s open (09:30:31 - 09:30:10 = 21s > 20s) -> triggers "回封大单"
         self._send_quote("002583.SZ", 9, 30, 31, bid=10.0, bid_vol=20000, open_price=10.0, limit_up=10.0, last_close=9.09)
-        self._send_order("002583.SZ", 9, 30, 32, price=10.0, volume=1000000, order_id="AUC_RESEAL")
+        self._send_confirmed_trigger("002583.SZ", 9, 30, 32, price=10.0, volume=1000000, order_id="AUC_RESEAL")
         self.assertEqual(len(self.submitted), 1)
         self.assertEqual(self.submitted[0][1], "回封大单")
 
@@ -321,7 +334,7 @@ class FirstSealAndResealStateMachineTests(unittest.TestCase):
 
         # Reseal trigger at 09:57:12
         self._send_quote("600376.SH", 9, 57, 11, bid=3.84, bid_vol=30000, low=3.74)
-        self._send_order("600376.SH", 9, 57, 12, ms=100, order_id="RS_1")
+        self._send_confirmed_trigger("600376.SH", 9, 57, 12, ms=100, order_id="RS_1")
         self.assertEqual(len(self.submitted), 1)
         self.assertEqual(self.submitted[0][1], "回封大单")
 
@@ -333,7 +346,7 @@ class FirstSealAndResealStateMachineTests(unittest.TestCase):
         self.assertFalse(inst["reseal_ready"])
 
         # Still sealed -> cannot retrigger
-        self._send_order("600376.SH", 9, 57, 15, ms=100, order_id="RS_BLOCKED")
+        self._send_confirmed_trigger("600376.SH", 9, 57, 15, ms=100, order_id="RS_BLOCKED")
         self.assertEqual(len(self.submitted), 1)
 
         # Opens at 09:58:02 -> re-activates reseal_ready=True
@@ -343,7 +356,7 @@ class FirstSealAndResealStateMachineTests(unittest.TestCase):
 
         # Reseals after 3s at 09:58:14 -> triggers second "回封大单"
         self._send_quote("600376.SH", 9, 58, 14, bid=3.84, bid_vol=12108, low=3.74)
-        self._send_order("600376.SH", 9, 58, 15, ms=100, order_id="RS_2")
+        self._send_confirmed_trigger("600376.SH", 9, 58, 15, ms=100, order_id="RS_2")
         self.assertEqual(len(self.submitted), 2)
         self.assertEqual(self.submitted[1][1], "回封大单")
 
@@ -356,7 +369,7 @@ class FirstSealAndResealStateMachineTests(unittest.TestCase):
         # End-to-end first-seal triggers immediately even when day_low == open_price
         self._send_quote("600100.SH", 9, 35, 0, bid=11.00, bid_vol=50000,
                          open_price=10.39, low=10.39, limit_up=11.00, last_close=10.00)
-        self._send_order("600100.SH", 9, 35, 1, ms=100, price=11.00, volume=1000000, order_id="LOW_OPEN_FS")
+        self._send_confirmed_trigger("600100.SH", 9, 35, 1, ms=100, price=11.00, volume=1000000, order_id="LOW_OPEN_FS")
         self.assertEqual(len(self.submitted), 1)
         self.assertEqual(self.submitted[0][1], "首封大单")
 
@@ -396,7 +409,7 @@ class FirstSealAndResealStateMachineTests(unittest.TestCase):
         # MUST be blocked because seal_start - break_event = 18s <= 20s!
         self._send_quote("002583.SZ", 9, 31, 18, bid=10.0, bid_vol=20000,
                          open_price=10.0, limit_up=10.0, last_close=9.09)
-        self._send_order("002583.SZ", 9, 31, 21, ms=100, price=10.0, volume=1000000, order_id="SNEAK_21S")
+        self._send_confirmed_trigger("002583.SZ", 9, 31, 21, ms=100, price=10.0, volume=1000000, order_id="SNEAK_21S")
         self.assertEqual(self.submitted, [])
 
         # Second open at 09:31:25 -> clears 20s guard and restores default 3s
@@ -407,7 +420,7 @@ class FirstSealAndResealStateMachineTests(unittest.TestCase):
         # Reseals after only 4s (>= 3s) at 09:31:29 -> triggers "回封大单"
         self._send_quote("002583.SZ", 9, 31, 29, bid=10.0, bid_vol=25000,
                          open_price=10.0, limit_up=10.0, last_close=9.09)
-        self._send_order("002583.SZ", 9, 31, 30, ms=100, price=10.0, volume=1000000, order_id="SECOND_OPEN_3S")
+        self._send_confirmed_trigger("002583.SZ", 9, 31, 30, ms=100, price=10.0, volume=1000000, order_id="SECOND_OPEN_3S")
         self.assertEqual(len(self.submitted), 1)
         self.assertEqual(self.submitted[0][1], "回封大单")
         self.assertEqual(self.submitted[0][2], "SECOND_OPEN_3S")
@@ -428,7 +441,7 @@ class FirstSealAndResealStateMachineTests(unittest.TestCase):
         self.assertEqual(self.submitted, [])
 
         # Pre-quote order at 20.100s (> 20s) -> triggers "回封大单"
-        self._send_order("002584.SZ", 9, 31, 20, ms=100, price=10.0, volume=1000000, order_id="PRE_20_1")
+        self._send_confirmed_trigger("002584.SZ", 9, 31, 20, ms=100, price=10.0, volume=1000000, order_id="PRE_20_1")
         self.assertEqual(len(self.submitted), 1)
         self.assertEqual(self.submitted[0][1], "回封大单")
         self.assertEqual(self.submitted[0][2], "PRE_20_1")
@@ -443,7 +456,7 @@ class FirstSealAndResealStateMachineTests(unittest.TestCase):
                          open_price=10.0, limit_up=10.0, last_close=9.09)
         self._send_quote("002585.SZ", 9, 31, 20, bid=10.0, bid_vol=20000,
                          open_price=10.0, limit_up=10.0, last_close=9.09)
-        self._send_order("002585.SZ", 9, 31, 21, ms=100, price=10.0, volume=1000000, order_id="EXACT_20_SEAL")
+        self._send_confirmed_trigger("002585.SZ", 9, 31, 21, ms=100, price=10.0, volume=1000000, order_id="EXACT_20_SEAL")
         self.assertEqual(self.submitted, [])
 
         # 21s seal triggers; zero-fill cancel clears 20s guard so next open uses 3s
@@ -455,7 +468,7 @@ class FirstSealAndResealStateMachineTests(unittest.TestCase):
                          open_price=10.0, limit_up=10.0, last_close=9.09)
         self._send_quote("002586.SZ", 9, 31, 21, bid=10.0, bid_vol=20000,
                          open_price=10.0, limit_up=10.0, last_close=9.09)
-        self._send_order("002586.SZ", 9, 31, 22, ms=100, price=10.0, volume=1000000, order_id="SEAL_21S")
+        self._send_confirmed_trigger("002586.SZ", 9, 31, 22, ms=100, price=10.0, volume=1000000, order_id="SEAL_21S")
         self.assertEqual(len(self.submitted), 1)
 
         inst_b["cancel_confirmed"] = True
@@ -467,7 +480,7 @@ class FirstSealAndResealStateMachineTests(unittest.TestCase):
                          open_price=10.0, limit_up=10.0, last_close=9.09)
         self._send_quote("002586.SZ", 9, 31, 34, bid=10.0, bid_vol=30000,
                          open_price=10.0, limit_up=10.0, last_close=9.09)
-        self._send_order("002586.SZ", 9, 31, 35, ms=100, price=10.0, volume=1000000, order_id="RETRY_4S")
+        self._send_confirmed_trigger("002586.SZ", 9, 31, 35, ms=100, price=10.0, volume=1000000, order_id="RETRY_4S")
         self.assertEqual(len(self.submitted), 2)
         self.assertEqual(self.submitted[1][2], "RETRY_4S")
 
@@ -483,7 +496,7 @@ class FirstSealAndResealStateMachineTests(unittest.TestCase):
                          open_price=5.40, limit_up=5.70, last_close=5.18)
         self._send_quote("002618.SZ", 9, 51, 17, bid=5.70, bid_vol=20000,
                          open_price=5.40, limit_up=5.70, last_close=5.18)
-        self._send_order("002618.SZ", 9, 51, 18, ms=100, price=5.70, volume=1000000, order_id="NON_LU_OPEN_4S")
+        self._send_confirmed_trigger("002618.SZ", 9, 51, 18, ms=100, price=5.70, volume=1000000, order_id="NON_LU_OPEN_4S")
         self.assertEqual(len(self.submitted), 1)
         self.assertEqual(self.submitted[0][1], "回封大单")
 

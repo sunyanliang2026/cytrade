@@ -1,5 +1,16 @@
 # 变更记录
 
+## 2026-12-25（队列跟踪版增加两段式大单确认触发与预备期队列回填）
+
+- 背景：避免仅出现单笔孤立大单扫涨停、后续无跟单时即刻发主单与哨兵单导致误成交；按人工确认的 5 点方案，仅对跟踪版在下单前增加二次确认。
+- 修改文件：`large_order_limit_up_queue_tracker/QMT_LARGE_ORDER_LIMIT_UP_QUEUE_TRACKER.py`、`large_order_limit_up_queue_tracker/DESIGN.md`、`large_order_limit_up_queue_tracker/README.md`、`large_order_limit_up_queue_tracker/tests/test_first_seal_and_reseal_state_machine.py`、`large_order_limit_up_queue_tracker/tests/test_two_stage_trigger_and_queue_backfill.py`。
+- 行为变化（仅队列跟踪版）：
+  - 新增常量 `LARGE_ORDER_CONFIRM_MIN_AMOUNT = 1500000.0` 与 `LARGE_ORDER_CONFIRM_WINDOW_SECONDS = 1.0`，首封大单与回封大单统一生效。
+  - 第一段保持现有领封大单门槛（`>90 万股 OR >500 万元`），满足状态、窗口、开盘低开/回踩或开板时长前提时暂不发单，进入 1 秒事件时间预备期（`[TRIGGER_PENDING_CONFIRM]`），同时缓存期间到达的涨停价买单并监听沪市 `l2order` / 深市 `l2transaction`（`tradeFlag=3`）撤单。
+  - 第二段要求在 1 秒事件时间内、且**仍处于有效 4 秒封板窗口内**出现另一笔金额严格 `>150 万元` 的新鲜涨停价买单，确认后（`[TRIGGER_CONFIRMED]`）才正式下单；1 秒超时、4 秒窗口过期、开板、状态变更或首笔领封大单在预备期内自撤均立即清空预备态（`[TRIGGER_PENDING_CLEARED]`）。
+  - 下单启动 `_queue_capture_start` 时，将 `[首笔领封大单 ~ 确认单]` 预备期缓存订单与预备期撤单完整回填至队列集合与累计/2 分钟撤单跟踪，保证 `FOLLOW_VERIFY`（1000 万）与 45%/70% 撤单率口径不失真。
+- 验证结果：GBK 严格解码、`py_compile` 编译、`unittest` 25 项测试全部通过；未触及账户或下单路由，仅修改 `large_order_limit_up_queue_tracker`，未同步到 QMT 部署目录。
+
 ## 2026-12-23（队列跟踪版涨停价开盘首次回封增加开板 >20 秒限制）
 
 - 背景：涨停价开盘（一字封板）标的开盘后若仅短暂开板数秒即回封，换手往往不充分，易再炸板；按人工确认方案，仅对跟踪版增加涨停价开盘首次回封的开板时长门槛。

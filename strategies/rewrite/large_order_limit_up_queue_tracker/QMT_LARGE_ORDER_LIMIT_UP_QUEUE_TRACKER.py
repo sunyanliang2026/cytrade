@@ -57,6 +57,8 @@ POOL_ITEMS = (
 
 LARGE_ORDER_MIN_VOLUME_SHARES = 900000
 LARGE_ORDER_MIN_AMOUNT = 5000000.0
+LARGE_ORDER_CONFIRM_MIN_AMOUNT = 1500000.0
+LARGE_ORDER_CONFIRM_WINDOW_SECONDS = 1.0
 RESEAL_MIN_SEAL_SECONDS = 10.0
 RESEAL_MIN_PEAK_AMOUNT = 100000000.0
 RESEAL_BREAK_SECONDS = 3.0
@@ -1049,6 +1051,7 @@ def _new_instance(code, amount):
         "reseal_window_source": "",
         "reseal_window_passed": False,
         "limit_up_open_first_reseal_pending": False,
+        "pending_trigger": None,
         "rearm_quote_cutoff": None, "reseal_break_event": None,
         "seen_order_ids": set(), "seen_order_queue": deque(),
         "seen_cancel_event_keys": set(), "seen_cancel_event_queue": deque(),
@@ -1229,6 +1232,143 @@ def _is_large_order_trigger(volume, amount):
     return volume > LARGE_ORDER_MIN_VOLUME_SHARES or amount > LARGE_ORDER_MIN_AMOUNT
 
 
+def _is_large_order_confirm(amount):
+    amount = _safe_float(amount) or 0.0
+    return amount > LARGE_ORDER_CONFIRM_MIN_AMOUNT
+
+
+def _clear_pending_trigger(inst, reason="", log=True):
+    pending = inst.get("pending_trigger")
+    if pending is None:
+        return False
+    inst["pending_trigger"] = None
+    if log:
+        _log("[TRIGGER_PENDING_CLEARED] code=%s path=%s first_order=%s reason=%s" % (
+            _stock_label(inst["code"], inst),
+            pending.get("reason") or "",
+            pending.get("first_order_id") or "无编号",
+            reason or "unspecified"))
+    return True
+
+
+def _pending_trigger_add_order(pending, event_key, order_id, volume, amount,
+                               event_raw, event_seconds):
+    order_id = str(order_id or "")
+    key = order_id or str(event_key or "")
+    if not key or key in pending["order_keys"]:
+        return None
+    rec = {
+        "key": key,
+        "event_key": event_key,
+        "order_id": order_id,
+        "volume": max(0.0, _safe_float(volume) or 0.0),
+        "amount": max(0.0, _safe_float(amount) or 0.0),
+        "event_raw": event_raw,
+        "event_seconds": event_seconds,
+        "cancel_volume": 0.0,
+    }
+    pending["order_keys"].add(key)
+    pending["orders"].append(rec)
+    if order_id:
+        pending["orders_by_id"][order_id] = rec
+    return rec
+
+
+def _pending_trigger_start(inst, reason, event_key, order_info):
+    event_raw = order_info.get("event_raw")
+    first_seconds = _event_seconds(event_raw)
+    if first_seconds is None:
+        return None
+    order_id = str(order_info.get("order_id") or "")
+    volume = _safe_float(order_info.get("volume")) or 0.0
+    amount = _safe_float(order_info.get("amount")) or 0.0
+    pending = {
+        "reason": reason,
+        "first_order_key": event_key,
+        "first_order_id": order_id,
+        "first_order": dict(order_info),
+        "first_event_seconds": first_seconds,
+        "deadline_seconds": first_seconds + LARGE_ORDER_CONFIRM_WINDOW_SECONDS,
+        "orders": [],
+        "order_keys": set(),
+        "orders_by_id": {},
+        "cancels": [],
+        "cancel_keys": set(),
+    }
+    _pending_trigger_add_order(
+        pending, event_key, order_id, volume, amount, event_raw, first_seconds)
+    inst["pending_trigger"] = pending
+    _log("[TRIGGER_PENDING_CONFIRM] code=%s path=%s first_order=%s qty=%d "
+         "amount=%.2f event_time=%s deadline_event_seconds=%.3f "
+         "confirm_min_amount=%.0f window_s=%.1f" % (
+             _stock_label(inst["code"], inst), reason,
+             order_id or "无编号", int(volume), amount,
+             _format_event_timestamp(event_raw) or str(event_raw or ""),
+             pending["deadline_seconds"],
+             LARGE_ORDER_CONFIRM_MIN_AMOUNT,
+             LARGE_ORDER_CONFIRM_WINDOW_SECONDS))
+    return pending
+
+
+def _pending_trigger_record_cancel(inst, order_id, cancel_volume, source,
+                                   event_raw, received_at=None):
+    pending = inst.get("pending_trigger")
+    if not pending:
+        return False
+    order_id = str(order_id or "")
+    rec = pending["orders_by_id"].get(order_id)
+    if not rec:
+        return False
+    cancel_volume = _safe_float(cancel_volume) or 0.0
+    cancel_key = "%s:%s:%s" % (order_id, event_raw or "", cancel_volume)
+    if cancel_key in pending["cancel_keys"]:
+        return False
+    pending["cancel_keys"].add(cancel_key)
+    pending["cancels"].append({
+        "order_id": order_id,
+        "cancel_volume": cancel_volume,
+        "source": source,
+        "event_raw": event_raw,
+        "received_at": received_at,
+    })
+    rec["cancel_volume"] += cancel_volume
+    if (pending.get("first_order_id") and
+            order_id == pending["first_order_id"] and
+            rec["volume"] > 0 and
+            rec["cancel_volume"] >= rec["volume"] - 1e-8):
+        _clear_pending_trigger(inst, "first_order_cancelled")
+    return True
+
+
+def _pending_trigger_l2order_ingress(inst, source, event_raw, received_at):
+    pending = inst.get("pending_trigger")
+    if not pending:
+        return
+    order_id = str(_field(source, "entrustNo", "orderNo", "order_id") or "")
+    direction = str(_field(source, "entrustDirection", "direction", "side") or "").upper()
+    price = _safe_float(_field(source, "price"))
+    volume = _safe_float(_field(source, "volume")) or 0.0
+    if _is_cancel_direction(direction):
+        if order_id:
+            _pending_trigger_record_cancel(
+                inst, order_id, volume, "l2order", event_raw, received_at=received_at)
+        return
+    event_seconds = _event_seconds(event_raw)
+    if event_seconds is None:
+        return
+    if (event_seconds < pending["first_event_seconds"] or
+            event_seconds > pending["deadline_seconds"] + 1e-6):
+        return
+    if (not _is_buy_direction(direction) or not price or not volume or
+            not inst.get("limit_up") or abs(price - inst["limit_up"]) >= 1e-8):
+        return
+    amount = _order_amount(price, volume, _field(source, "amount"))
+    event_key = order_id or "event:%s:%s:%s:%s" % (
+        event_raw or "", price, volume, direction)
+    _pending_trigger_add_order(
+        pending, event_key, order_id, volume, amount, event_raw, event_seconds)
+
+
 def _opening_low_filter_met(inst):
     opening = _safe_float(inst.get("open_price"))
     if not opening:
@@ -1360,6 +1500,7 @@ def _first_seal_window_update(inst, event_raw, source, sealed_signal=False):
     if event_seconds > deadline_seconds:
         if not inst.get("first_seal_window_passed"):
             inst["first_seal_window_passed"] = True
+            _clear_pending_trigger(inst, "first_seal_window_passed")
             _log("[FIRST_SEAL_WINDOW_PASSED] stock=%s source=%s event_time=%s "
                  "deadline_event_seconds=%.3f action=wait_confirmed_open "
                  "in_window_l2order_callbacks_still_eligible=true" % (
@@ -1382,6 +1523,7 @@ def _reseal_window_update(inst, event_raw, source, sealed_signal=False,
 
     start_seconds = inst.get("reseal_window_start_seconds")
     if open_signal:
+        _clear_pending_trigger(inst, "reseal_board_opened")
         if start_seconds is not None and (event_seconds > start_seconds or open_transition):
             cleared_first_reseal_20s = False
             if open_transition:
@@ -1438,6 +1580,7 @@ def _reseal_window_update(inst, event_raw, source, sealed_signal=False,
     if event_seconds > deadline_seconds:
         if not inst.get("reseal_window_passed"):
             inst["reseal_window_passed"] = True
+            _clear_pending_trigger(inst, "reseal_window_passed")
             _log("[RESEAL_WINDOW_PASSED] stock=%s source=%s event_time=%s "
                  "deadline_event_seconds=%.3f action=wait_confirmed_open" % (
                      _stock_label(inst["code"], inst),
@@ -1460,6 +1603,7 @@ def _limit_price(inst, quote=None):
 def _set_state(inst, state, reason=""):
     previous_state = inst.get("state", "UNKNOWN")
     if previous_state != state:
+        _clear_pending_trigger(inst, "state_changed:%s->%s" % (previous_state, state))
         inst["state"] = state
         inst["last_log_reason"] = reason
         _log("[状态] %s %s -> %s reason=%s" % (
@@ -2119,9 +2263,14 @@ def _queue_capture_start(inst, trigger_order_key, trigger_order):
     now_epoch = time.time()
     if trigger_seconds is None:
         trigger_seconds = now.hour * 3600 + now.minute * 60 + now.second + now.microsecond / 1000000.0
-    trigger_epoch = _event_epoch_seconds(event_raw, now_epoch)
-    if trigger_epoch is None:
-        trigger_epoch = now_epoch
+    confirm_epoch = _event_epoch_seconds(event_raw, now_epoch)
+    if confirm_epoch is None:
+        confirm_epoch = now_epoch
+    first_order_event_raw = trigger_order.get("first_order_event_raw")
+    window_start_epoch = (_event_epoch_seconds(first_order_event_raw, now_epoch)
+                          if first_order_event_raw is not None else confirm_epoch)
+    if window_start_epoch is None or window_start_epoch > confirm_epoch:
+        window_start_epoch = confirm_epoch
     inst["queue_capture_active"] = True
     inst["queue_capture_started_at"] = time.time()
     inst["queue_capture_trigger_seconds"] = trigger_seconds
@@ -2141,8 +2290,8 @@ def _queue_capture_start(inst, trigger_order_key, trigger_order):
     inst["queue_cancel_window_generation"] += 1
     window = {
         "generation": inst["queue_cancel_window_generation"],
-        "trigger_epoch": trigger_epoch,
-        "deadline_epoch": trigger_epoch + QUEUE_CANCEL_RATIO_2MIN_WINDOW_SECONDS,
+        "trigger_epoch": window_start_epoch,
+        "deadline_epoch": confirm_epoch + QUEUE_CANCEL_RATIO_2MIN_WINDOW_SECONDS,
         "trigger_event": event_raw or "",
         "submit_token": inst.get("submit_token"),
         "orders": [], "orders_by_id": {},
@@ -2169,12 +2318,25 @@ def _queue_capture_start(inst, trigger_order_key, trigger_order):
     inst["sentinel_cancel_deferred_logged"] = False
     inst["sentinel_cancel_attempts"] = 0
     inst["sentinel_seen_deal_ids"] = set()
+    pre_orders = trigger_order.get("pre_captured_orders") or []
+    for rec in pre_orders:
+        _queue_capture_add_order(
+            inst, rec.get("event_key"), rec.get("order_id"),
+            _safe_float(rec.get("volume")) or 0.0,
+            _safe_float(rec.get("amount")) or 0.0,
+            rec.get("event_raw"), rec.get("event_seconds"))
     _queue_capture_add_order(
         inst, trigger_order_key, trigger_order.get("order_id"),
         _safe_float(trigger_order.get("volume")) or 0.0,
         _order_amount(trigger_price, trigger_order.get("volume"),
                       trigger_order.get("amount")),
         event_raw, trigger_seconds)
+    pre_cancels = trigger_order.get("pre_captured_cancels") or []
+    for cancel_rec in pre_cancels:
+        _queue_track_cancel(
+            inst, cancel_rec.get("order_id"), cancel_rec.get("cancel_volume"),
+            cancel_rec.get("source") or "l2order", cancel_rec.get("event_raw"),
+            received_at=cancel_rec.get("received_at"))
     _log("[QUEUE_CAPTURE_START] code=%s trigger_event=%s fallback_seconds=%.1f" % (
              _stock_label(inst["code"], inst),
              _format_event_timestamp(event_raw) or str(event_raw or ""),
@@ -2183,6 +2345,8 @@ def _queue_capture_start(inst, trigger_order_key, trigger_order):
 
 
 def _queue_l2order_ingress(inst, source, event_raw, received_at, ContextInfo=None):
+    if inst.get("pending_trigger") is not None:
+        _pending_trigger_l2order_ingress(inst, source, event_raw, received_at)
     if not inst.get("queue_capture_active") and not inst.get("queue_tracked_orders"):
         return
     event_seconds = _event_seconds(event_raw)
@@ -2654,7 +2818,9 @@ def _submit(inst, reason, trigger_order_key=None, trigger_order=None):
             if signal_received_at is not None else None)
         if reason in VALIDATED_SUBMIT_REASONS:
             _start_validation(inst)
-        _set_trigger_order(inst, trigger_order_key, trigger_order)
+        watch_order = (trigger_order.get("lead_order") if trigger_order else None) or trigger_order
+        watch_key = (trigger_order.get("lead_order_key") if trigger_order else None) or trigger_order_key
+        _set_trigger_order(inst, watch_key, watch_order)
         if trigger_order:
             queue_capture_started = _queue_capture_start(
                 inst, trigger_order_key, trigger_order)
@@ -2830,7 +2996,7 @@ def _rearm_after_cancel(inst, quote_event_raw):
         queue_capture_total_volume=0.0, queue_capture_orders=[],
         queue_capture_order_keys=set(), queue_tracked_orders={},
         queue_pending_cancel_logs=[], sentinel_token=None, sentinel_order_id=None,
-        rearm_quote_cutoff=None, last_l2quote={})
+        pending_trigger=None, rearm_quote_cutoff=None, last_l2quote={})
     if inst["state"] == STATE_READY:
         # Keep seal_started / seal_peak so opening determines whether this seal qualified.
         inst["first_seal_window_passed"] = True
@@ -3321,6 +3487,7 @@ def _handle_quote(code, period, payload):
                     _now() - inst["seal_started"] > RESEAL_MIN_SEAL_SECONDS and
                     inst["seal_peak"] >= RESEAL_MIN_PEAK_AMOUNT
                 )
+                _clear_pending_trigger(inst, "board_opened")
                 inst["seal_started"] = None
                 inst["seal_peak"] = 0.0
                 if qualified_seal:
@@ -3574,31 +3741,76 @@ def _handle_l2order(code, payload, subscription_generation=None):
             reseal_window_allowed = _reseal_window_update(
                 inst, event_raw, "l2order")
 
-        trigger_reason = None
-        first_seal_trigger = False
-        if ((first_seal_window_allowed or first_seal_before_quote)
-                and _is_large_order_trigger(volume, amount)
-                and _opening_low_filter_met(inst)):
-            trigger_reason = "首封大单"
-            first_seal_trigger = True
-        elif (
+        first_seal_eligible = bool(
+            (first_seal_window_allowed or first_seal_before_quote)
+            and _opening_low_filter_met(inst)
+        )
+        reseal_eligible = bool(
             reseal_window_allowed
             and inst["state"] == STATE_WAIT_RESEAL
             and inst.get("reseal_ready")
             and _reseal_break_duration_met(inst, event_raw)
-            and _is_large_order_trigger(volume, amount)
-        ):
-            trigger_reason = "回封大单"
-        if trigger_reason:
-            if _submit(inst, trigger_reason, event_key, {
+        )
+        candidate_reason = ("首封大单" if first_seal_eligible else
+                            "回封大单" if reseal_eligible else None)
+
+        trigger_reason = None
+        submit_order_info = None
+        pending = inst.get("pending_trigger")
+        if pending is not None:
+            if candidate_reason != pending.get("reason"):
+                _clear_pending_trigger(inst, "window_or_state_ineligible")
+                pending = None
+            elif (order_event_seconds is None or
+                  order_event_seconds > pending["deadline_seconds"] + 1e-6):
+                _clear_pending_trigger(inst, "confirm_window_expired")
+                pending = None
+            elif (order_event_seconds >= pending["first_event_seconds"] and
+                  event_key != pending["first_order_key"] and
+                  _is_large_order_confirm(amount)):
+                _pending_trigger_add_order(
+                    pending, event_key, order_id, volume, amount,
+                    event_raw, order_event_seconds)
+                pre_orders = list(pending["orders"])
+                pre_cancels = list(pending["cancels"])
+                lead_order = dict(pending["first_order"])
+                lead_key = pending["first_order_key"]
+                gap_ms = max(0.0, (order_event_seconds - pending["first_event_seconds"]) * 1000.0)
+                inst["pending_trigger"] = None
+                trigger_reason = candidate_reason
+                submit_order_info = {
                     "order_id": order_id, "price": price, "volume": volume,
                     "amount": amount, "direction": direction,
-                    "event_time": event_time, "event_raw": event_raw}):
-                if first_seal_trigger:
+                    "event_time": event_time, "event_raw": event_raw,
+                    "lead_order": lead_order, "lead_order_key": lead_key,
+                    "first_order_event_raw": lead_order.get("event_raw"),
+                    "pre_captured_orders": pre_orders,
+                    "pre_captured_cancels": pre_cancels,
+                }
+                _log("[TRIGGER_CONFIRMED] code=%s path=%s first_order=%s "
+                     "confirm_order=%s confirm_amount=%.2f gap_ms=%.0f "
+                     "pre_orders=%d pre_cancels=%d" % (
+                         _stock_label(inst["code"], inst), trigger_reason,
+                         lead_order.get("order_id") or "无编号",
+                         order_id or "无编号", amount, gap_ms,
+                         len(pre_orders), len(pre_cancels)))
+
+        if trigger_reason and submit_order_info:
+            if _submit(inst, trigger_reason, event_key, submit_order_info):
+                if trigger_reason == "首封大单":
                     inst["first_seal_window_triggered"] = True
                 _log("[大单触发] %s 路径=%s 委托=%s 数量=%d股(%.2f手) 金额=%.2f" % (
                     inst["code"], trigger_reason, order_id or "无编号", int(volume),
                     volume / 100.0, amount))
+            return
+
+        if (inst.get("pending_trigger") is None and candidate_reason is not None and
+                _is_large_order_trigger(volume, amount)):
+            _pending_trigger_start(inst, candidate_reason, event_key, {
+                "order_id": order_id, "price": price, "volume": volume,
+                "amount": amount, "direction": direction,
+                "event_time": event_time, "event_raw": event_raw,
+            })
             return
 
 def _handle_l2transaction(code, payload):
@@ -3609,7 +3821,8 @@ def _handle_l2transaction(code, payload):
             inst["state"] == STATE_SKIPPED or
             (inst["state"] == STATE_DONE and not inst.get("queue_tracked_orders"))):
         return
-    if not inst.get("l2transaction_monitor_active"):
+    pending = inst.get("pending_trigger")
+    if not inst.get("l2transaction_monitor_active") and not pending:
         return
     source = _unwrap(code, payload)
     trade_flag = _field(source, "tradeFlag", "trade_flag", "flag")
@@ -3620,6 +3833,14 @@ def _handle_l2transaction(code, payload):
         return
     event_raw = _field(source, "time", "stime", "timestamp")
     event_time = _event_time(_field(source, "stime", "time", "timestamp"))
+    if pending and order_id in pending.get("orders_by_id", {}):
+        cancel_volume = _safe_float(
+            _field(source, "volume", "tradeVolume", "trade_volume")) or 0
+        _pending_trigger_record_cancel(
+            inst, order_id, cancel_volume, "l2transaction", event_raw,
+            received_at=received_at)
+    if not inst.get("l2transaction_monitor_active"):
+        return
     if order_id in inst.get("queue_tracked_orders", {}):
         cancel_volume = _safe_float(
             _field(source, "volume", "tradeVolume", "trade_volume")) or 0
