@@ -20,39 +20,17 @@ STRATEGY_NAME = "large_order_limit_up_queue_tracker"
 ORDER_TYPE_BUY = 1101
 PRICE_TYPE_LIMIT = 11
 
-POOL_TRADE_DATE = "20261210"
+POOL_TRADE_DATE = "20261225"
 
 POOL_ITEMS = (
-    ("002786", 31000.0),
-    ("000521", 31000.0),
-    ("603040", 31000.0),
-    ("603112", 31000.0),
-    ("000721", 31000.0),
-    ("603098", 31000.0),
-    ("002467", 31000.0),
-    ("603316", 31000.0),
-    ("600255", 31000.0),
-    ("000555", 31000.0),
-    ("600198", 31000.0),
-    ("003005", 31000.0),
-    ("002076", 31000.0),
-    ("600654", 31000.0),
-    ("600173", 31000.0),
-    ("603051", 31000.0),
-    ("002338", 31000.0),
-    ("002456", 31000.0),
-    ("603360", 31000.0),
-    ("002642", 31000.0),
-    ("600120", 31000.0),
-    ("000066", 31000.0),
-    ("603929", 31000.0),
-    ("000905", 31000.0),
-    ("603025", 31000.0),
-    ("000888", 31000.0),
-    ("001212", 31000.0),
-    ("688698", 31000.0),
-    ("002339", 31000.0),
-    ("603203", 31000.0),
+    ("002645", 18000.0),
+    ("600392", 18000.0),
+    ("600058", 18000.0),
+    ("600868", 18000.0),
+    ("002882", 18000.0),
+    ("603906", 18000.0),
+    ("600120", 18000.0),
+    ("002101", 18000.0),
 )
 
 LARGE_ORDER_MIN_VOLUME_SHARES = 900000
@@ -107,6 +85,10 @@ QUEUE_CAPTURE_FALLBACK_SECONDS = 1.0
 QUEUE_CANCEL_RATIO_THRESHOLD = 0.70
 QUEUE_CANCEL_RATIO_2MIN_WINDOW_SECONDS = 120.0
 QUEUE_CANCEL_RATIO_2MIN_THRESHOLD = 0.45
+QUEUE_CANCEL_RATIO_2MIN_CANCEL_REASON = (
+    "queue_cancel_ratio_2min_%dpct" %
+    int(round(QUEUE_CANCEL_RATIO_2MIN_THRESHOLD * 100.0))
+)
 QUEUE_SENTINEL_VOLUME_SHARES = 100
 QUEUE_SENTINEL_PRICE_OFFSET = 0.01
 QUEUE_SENTINEL_LOOKUP_RETRY_SECONDS = 0.1
@@ -673,20 +655,26 @@ def _resubscribe_l2order(C, inst, received_at, event_raw, trigger="stale_event")
         return False
     old_ids = [sub_id for sub_id in list(inst.get("sub_ids", []))
                if inst.get("sub_periods", {}).get(sub_id) == "l2order"]
+    removed_ids = set()
     for sub_id in old_ids:
         try:
             result = C.unsubscribe_quote(sub_id)
             _SUBSCRIPTIONS[:] = [active_id for active_id in _SUBSCRIPTIONS
                                  if active_id != sub_id]
             inst.get("sub_periods", {}).pop(sub_id, None)
+            removed_ids.add(sub_id)
             _log("[L2ORDER_RESUBSCRIBE_UNSUBSCRIBE] code=%s sub_id=%s result=%r" %
                  (inst["code"], sub_id, result))
         except Exception as exc:
             _log("[L2ORDER_RESUBSCRIBE_UNSUBSCRIBE_FAIL] code=%s sub_id=%s error=%r" %
                  (inst["code"], sub_id, exc))
+            if removed_ids:
+                inst["sub_ids"][:] = [sid for sid in inst.get("sub_ids", [])
+                                      if sid not in removed_ids]
             return False
     inst["sub_ids"][:] = [sub_id for sub_id in inst.get("sub_ids", [])
-                           if inst.get("sub_periods", {}).get(sub_id) != "l2order"]
+                           if sub_id not in removed_ids
+                           and inst.get("sub_periods", {}).get(sub_id) != "l2order"]
     inst["l2order_resubscribe_attempts"] = attempts + 1
     inst["l2order_requested_at"] = received_at
     inst["l2order_raw_first_callback_at"] = None
@@ -1616,6 +1604,7 @@ def _unsubscribe_instance(inst):
     if inst.get("subscriptions_stopped"):
         return 0, 0
     inst["subscriptions_stopped"] = True
+    inst["l2order_drain_until"] = None
     unsubscribed = 0
     failed = 0
     remaining = []
@@ -2070,7 +2059,7 @@ def _queue_cancel_window_check(inst, window=None, ContextInfo=None):
              100.0 * cancelled_volume / total_volume,
              QUEUE_CANCEL_RATIO_2MIN_THRESHOLD * 100.0, action))
     if can_cancel:
-        _request_cancel(inst, "queue_cancel_ratio_2min_40pct", ContextInfo)
+        _request_cancel(inst, QUEUE_CANCEL_RATIO_2MIN_CANCEL_REASON, ContextInfo)
     return can_cancel
 
 
@@ -2946,7 +2935,7 @@ def _confirm_cancel(inst, status=None):
         _set_state(inst, STATE_DONE, "主单撤单后结束")
     elif (inst.get("cancel_due_reason") in (
               QUEUE_FOLLOW_VERIFY_CANCEL_REASON,
-              "queue_cancel_ratio_2min_40pct")
+              QUEUE_CANCEL_RATIO_2MIN_CANCEL_REASON)
             or inst.get("queue_cancel_ratio_triggered")
             or inst.get("queue_cancel_window_triggered")):
         if inst.get("rearm_quote_cutoff") is None:
@@ -3813,6 +3802,19 @@ def _handle_l2order(code, payload, subscription_generation=None):
             })
             return
 
+def _record_l2transaction_first_callback(inst, code, source, received_at):
+    requested_at = inst.get("l2transaction_requested_at")
+    if requested_at is not None and inst.get("l2transaction_first_callback_at") is None:
+        inst["l2transaction_first_callback_at"] = received_at
+        callback_delay_ms = (received_at - requested_at) * 1000.0
+        event_delay_ms = _latency_ms(
+            _field(source, "time", "stime", "timestamp"), received_at)
+        _log("[L2TRANSACTION_FIRST_CALLBACK] code=%s subscribe_to_callback_ms=%.1f "
+             "event_delay_ms=%s" % (
+                 code, callback_delay_ms,
+                 "%.1f" % event_delay_ms if event_delay_ms is not None else "n/a"))
+
+
 def _handle_l2transaction(code, payload):
     # Reject delayed callbacks before taking the strategy lock or copying data.
     received_at = time.time()
@@ -3821,6 +3823,7 @@ def _handle_l2transaction(code, payload):
             inst["state"] == STATE_SKIPPED or
             (inst["state"] == STATE_DONE and not inst.get("queue_tracked_orders"))):
         return
+    _CALLBACK_COUNTS["l2transaction"] = _CALLBACK_COUNTS.get("l2transaction", 0) + 1
     pending = inst.get("pending_trigger")
     if not inst.get("l2transaction_monitor_active") and not pending:
         return
@@ -3833,13 +3836,18 @@ def _handle_l2transaction(code, payload):
         return
     event_raw = _field(source, "time", "stime", "timestamp")
     event_time = _event_time(_field(source, "stime", "time", "timestamp"))
+    matched_queue_cancel = False
     if pending and order_id in pending.get("orders_by_id", {}):
         cancel_volume = _safe_float(
             _field(source, "volume", "tradeVolume", "trade_volume")) or 0
         _pending_trigger_record_cancel(
             inst, order_id, cancel_volume, "l2transaction", event_raw,
             received_at=received_at)
+        matched_queue_cancel = True
     if not inst.get("l2transaction_monitor_active"):
+        if matched_queue_cancel:
+            _record_l2transaction_first_callback(inst, code, source, received_at)
+            _record_l2_ingress(code, "l2transaction", source, received_at)
         return
     if order_id in inst.get("queue_tracked_orders", {}):
         cancel_volume = _safe_float(
@@ -3847,28 +3855,25 @@ def _handle_l2transaction(code, payload):
         _queue_track_cancel(
             inst, order_id, cancel_volume, "l2transaction", event_raw,
             received_at=received_at)
+        matched_queue_cancel = True
     trigger_order_id = str(inst.get("trigger_order_id") or "")
     if not trigger_order_id or order_id != trigger_order_id:
+        if matched_queue_cancel:
+            _record_l2transaction_first_callback(inst, code, source, received_at)
+            _record_l2_ingress(code, "l2transaction", source, received_at)
         return
-    _CALLBACK_COUNTS["l2transaction"] = _CALLBACK_COUNTS.get("l2transaction", 0) + 1
     with _LOCK:
         inst = _INSTANCES.get(code)
         if (_SESSION_STRATEGY_STOPPED or not inst or inst.get("subscriptions_stopped") or
                 inst["state"] == STATE_SKIPPED or
                 (inst["state"] == STATE_DONE and not inst.get("queue_tracked_orders"))):
             return
-        requested_at = inst.get("l2transaction_requested_at")
-        if requested_at is not None and inst.get("l2transaction_first_callback_at") is None:
-            inst["l2transaction_first_callback_at"] = received_at
-            callback_delay_ms = (received_at - requested_at) * 1000.0
-            event_delay_ms = _latency_ms(
-                _field(source, "time", "stime", "timestamp"), received_at)
-            _log("[L2TRANSACTION_FIRST_CALLBACK] code=%s subscribe_to_callback_ms=%.1f "
-                 "event_delay_ms=%s" % (
-                     code, callback_delay_ms,
-                     "%.1f" % event_delay_ms if event_delay_ms is not None else "n/a"))
+        _record_l2transaction_first_callback(inst, code, source, received_at)
         if not _external_cancel_watch_active(inst):
-            _record_entry_drop("l2transaction", "cancel_not_needed")
+            if matched_queue_cancel:
+                _record_l2_ingress(code, "l2transaction", source, received_at)
+            else:
+                _record_entry_drop("l2transaction", "cancel_not_needed")
             return
         volume = _safe_float(_field(source, "volume", "tradeVolume", "trade_volume")) or 0
         price = _safe_float(_field(source, "price"))
@@ -4121,24 +4126,30 @@ def _summary():
         requested_at = metrics.get("requested_at")
         raw_first_at = metrics.get("raw_first_at")
         fresh_first_at = metrics.get("fresh_first_at")
+        active_sub_ids = [sub_id for sub_id in inst.get("sub_ids", [])
+                          if inst.get("sub_periods", {}).get(sub_id) == "l2order"]
+        l2order_stopped = bool(
+            inst.get("subscriptions_stopped") or
+            inst.get("state") == STATE_SKIPPED or
+            not active_sub_ids)
         if requested_at is None:
             raw_elapsed = "n/a"
             fresh_elapsed = "n/a"
         else:
             raw_elapsed = ("%.0fms" % ((raw_first_at - requested_at) * 1000.0)
                            if raw_first_at is not None else
-                           "waiting:%.0fms" % ((summary_now - requested_at) * 1000.0))
+                           ("stopped" if l2order_stopped else
+                            "waiting:%.0fms" % ((summary_now - requested_at) * 1000.0)))
             fresh_elapsed = ("%.0fms" % ((fresh_first_at - requested_at) * 1000.0)
                              if fresh_first_at is not None else
-                             "waiting:%.0fms" % ((summary_now - requested_at) * 1000.0))
-        active_sub_ids = [sub_id for sub_id in inst.get("sub_ids", [])
-                          if inst.get("sub_periods", {}).get(sub_id) == "l2order"]
+                             ("stopped" if l2order_stopped else
+                              "waiting:%.0fms" % ((summary_now - requested_at) * 1000.0)))
         sub_id = metrics.get("sub_id") or (active_sub_ids[-1] if active_sub_ids else "none")
         stale_total = sum(item.get("stale_count", 0)
                           for item in metrics_by_generation.values())
         drain_logs = sum(item.get("drain_log_count", 0)
                          for item in metrics_by_generation.values())
-        drain_until = inst.get("l2order_drain_until")
+        drain_until = None if l2order_stopped else inst.get("l2order_drain_until")
         _log("[L2ORDER_STOCK] code=%s subscription=%s sub_id=%s registered=%s "
              "resubscribe=%d raw_first=%s fresh_first=%s stale_total=%d "
              "stale_suppressed=%d drain_logs=%d stream_ready=%s drain_until=%s" % (
