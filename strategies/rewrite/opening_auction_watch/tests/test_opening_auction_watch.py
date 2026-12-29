@@ -489,6 +489,67 @@ class OpeningAuctionWatchTests(unittest.TestCase):
         self.assertTrue(any("[AUCTION_WATCH_RANK]" in line for line in printed))
         self.assertTrue(any("[AUCTION_WATCH_CLEANUP]" in line for line in printed))
 
+    def test_instrument_status_positive_days_filtered_and_trade_index_dedup_and_ascii_logs(self):
+        details = {
+            "000301.SZ": {"InstrumentName": "正常股", "PreClose": 10.0, "UpStopPrice": 11.0, "FloatVolume": 200_000_000, "InstrumentStatus": 0},
+            "000302.SZ": {"InstrumentName": "负一特殊", "PreClose": 10.0, "UpStopPrice": 11.0, "FloatVolume": 200_000_000, "InstrumentStatus": -1},
+            "000303.SZ": {"InstrumentName": "停牌五天", "PreClose": 10.0, "UpStopPrice": 11.0, "FloatVolume": 200_000_000, "InstrumentStatus": 5},
+            "000304.SZ": {"InstrumentName": "停牌十八天", "PreClose": 10.0, "UpStopPrice": 11.0, "FloatVolume": 200_000_000, "InstrumentStatus": 18},
+        }
+        ticks = {
+            "000301.SZ": {"bidPrice": [10.60, 0], "askPrice": [10.60, 0], "bidVol": [5000, 10], "askVol": [5000, 0]},
+        }
+        ctx = FakeContext(sectors={"沪深A股": list(details.keys())}, details=details, full_ticks=ticks)
+        with mock.patch.object(QMT, "_now_dt", return_value=dt.datetime(2026, 12, 29, 9, 24, 35)):
+            QMT.init(ctx)
+
+        # InstrumentStatus=5 与 18 均应在盘前静态底池被过滤，0 与 -1 保留
+        self.assertEqual(sorted(QMT._STATIC_UNIVERSE.keys()), ["000301.SZ", "000302.SZ"])
+        self.assertEqual(QMT._SCREEN_STATS["static_drop_reasons"]["suspended"], 2)
+
+        # 测试光大 QMT 实测字段 tradeIndex 去重（相同 tradeIndex 重复推送只计一次）
+        t_order_ms = int(dt.datetime(2026, 12, 29, 9, 24, 59, 500000).timestamp() * 1000)
+        t_tx_ms = int(dt.datetime(2026, 12, 29, 9, 25, 0, 0).timestamp() * 1000)
+        t_quote_ms = int(dt.datetime(2026, 12, 29, 9, 25, 1, 0).timestamp() * 1000)
+        ctx.emit("000301.SZ", "l2order", {
+            "000301.SZ": {
+                "time": t_order_ms, "entrustNo": 88001,
+                "entrustDirection": 1, "price": 10.90, "volume": 150000,
+            }
+        })
+        dup_tx = {
+            "time": t_tx_ms, "tradeIndex": 77001,
+            "buyNo": 88001, "sellNo": 99001, "tradeFlag": 2,
+            "price": 10.70, "volume": 150000, "amount": 1_605_000.0,
+        }
+        ctx.emit("000301.SZ", "l2transaction", {"000301.SZ": [dup_tx, dict(dup_tx)]})
+        ctx.emit("000301.SZ", "l2quote", {
+            "000301.SZ": {
+                "time": t_quote_ms,
+                "bidPrice": [10.70, 10.69], "askPrice": [10.71, 10.72],
+                "open": 10.70, "lastPrice": 10.70, "amount": 10_000_000.0,
+            }
+        })
+        with mock.patch.object(QMT, "_now_dt", return_value=dt.datetime(2026, 12, 29, 9, 26, 0)):
+            results = QMT._finalize_and_report(ctx)
+
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["auction_tx_count"], 1)
+        self.assertAlmostEqual(results[0]["strict_above_filled_amount"], 1_605_000.0, places=2)
+
+        # 确认核心汇总日志行中数值前后不再使用汉字单位/标签（避免 QMT 日志桥吞首位数字）
+        rank_lines = [line for line in self.logs if "[AUCTION_WATCH_RANK]" in line]
+        cand_lines = [line for line in self.logs if "[AUCTION_WATCH_CANDIDATES]" in line]
+        self.assertEqual(len(rank_lines), 1)
+        self.assertEqual(len(cand_lines), 1)
+        self.assertIn("mv=20.00yi", rank_lines[0])
+        self.assertIn("strict_gt_fill=160.5w(cnt=1,pct=16.1%,ord=163.5w/1)", rank_lines[0])
+        self.assertIn("ord=163.5w,fill=160.5w,r=100%", rank_lines[0])
+        self.assertIn("gt_fill=160.5w,ge_fill=160.5w", cand_lines[0])
+        for bad_token in ("万", "亿", "笔", "占", "报", "成", "抬升", "增"):
+            self.assertNotIn(bad_token, rank_lines[0])
+            self.assertNotIn(bad_token, cand_lines[0])
+
 
 if __name__ == "__main__":
     unittest.main()

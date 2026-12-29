@@ -138,13 +138,13 @@ def _format_hms_ms(seconds):
 def _format_yi(amount):
     if amount is None:
         return "n/a"
-    return "%.2f亿" % (float(amount) / 100_000_000.0)
+    return "%.2fyi" % (float(amount) / 100_000_000.0)
 
 
 def _format_wan(amount):
     if amount is None:
         return "n/a"
-    return "%.1f万" % (float(amount) / 10_000.0)
+    return "%.1fw" % (float(amount) / 10_000.0)
 
 
 def _safe_float(value, allow_zero=False):
@@ -210,8 +210,15 @@ def _is_excluded_name(name):
 def _is_explicitly_suspended(detail):
     status = _field(detail, "InstrumentStatus", "instrumentStatus", "status")
     if status is not None:
+        # 光大 QMT 实测 InstrumentStatus > 0 表示连续停牌天数（0 为正常，-1 为特殊状态交由盘口过滤）
+        try:
+            status_num = float(status)
+            if math.isfinite(status_num) and status_num > 0.0:
+                return True
+        except Exception:
+            pass
         text = str(status).strip().upper()
-        if text in ("1", "2", "SUSPENDED", "HALT", "HALTED", "PAUSE", "停牌"):
+        if text in ("SUSPENDED", "HALT", "HALTED", "PAUSE", "停牌"):
             return True
     is_suspended = _field(detail, "IsSuspended", "isSuspended", "suspended")
     if isinstance(is_suspended, bool):
@@ -678,7 +685,7 @@ def _build_static_universe(C):
 
         if len(samples) < UNIVERSE_SAMPLE_LOG_COUNT:
             samples.append(
-                "%s(pre=%.2f,float_vol=%.0f,mv=%s,up=%.2f,status=%s)"
+                "%s [pre=%.2f,float_vol=%.0f,mv=%s,up=%.2f,status=%s]"
                 % (
                     _stock_label(code, {"name": name}),
                     pre_close,
@@ -955,13 +962,13 @@ def _run_final_screen_and_subscribe(C):
         )
     )
     if selected:
-        preview = ", ".join(
-            "%s(%.2f%%,匹配%s%s)"
+        preview = " | ".join(
+            "%s [gain=%.2f%%,match=%s%s]"
             % (
                 _stock_label(item["code"], item["static"]),
                 float(item["book"]["gain"] or 0.0) * 100.0,
                 _format_wan(item["book"]["matched_amount"]),
-                ",涨停有卖单" if item["book"].get("limit_up_open_risk") else "",
+                ",risk_lu=Y" if item["book"].get("limit_up_open_risk") else "",
             )
             for item in selected
         )
@@ -1190,7 +1197,9 @@ def _handle_l2transaction(code, payload):
 
         buy_no = _normalize_order_id(_field(source, "buyNo", "buy_no", "bidOrderNo"))
         sell_no = _normalize_order_id(_field(source, "sellNo", "sell_no", "askOrderNo"))
-        trade_no = _normalize_order_id(_field(source, "tradeNo", "trade_no", "seq", "bizIndex"))
+        trade_no = _normalize_order_id(
+            _field(source, "tradeIndex", "trade_index", "tradeNo", "trade_no", "seq", "bizIndex")
+        )
         dedup_key = trade_no or (
             "tx:%.3f:%s:%s:%.4f:%.1f" % (event_sec, buy_no, sell_no, price, volume)
         )
@@ -1515,7 +1524,7 @@ def _finalize_and_report(C):
     )
     if no_match_samples:
         _log(
-            "[AUCTION_WATCH_BUYNO_DIAG] 存在同有委托与成交但buyNo未命中样本: %s"
+            "[AUCTION_WATCH_BUYNO_DIAG] no_match_samples=%s"
             % " | ".join(no_match_samples)
         )
 
@@ -1523,7 +1532,7 @@ def _finalize_and_report(C):
         top_orders_text = "none"
         if row["matched_large_details"]:
             top_orders_text = ";".join(
-                "%s@%s(%.2f%s,报%s/成%s/%.0f%%)"
+                "%s@%s(px=%.2f%s,ord=%s,fill=%s,r=%.0f%%)"
                 % (
                     item["entrust_no"] or "no_id",
                     _format_hms_ms(item["event_sec"]),
@@ -1536,9 +1545,9 @@ def _finalize_and_report(C):
                 for item in row["matched_large_details"]
             )
         _log(
-            "[AUCTION_WATCH_RANK] #%02d %s mv=%s gain=%.2f%%->%.2f%%(%.2f) "
-            "open_amt=%s strict_gt_fill=%s(%d笔,占%.1f%%,报%s/%d笔) "
-            "ge_fill=%s(%d笔,占%.1f%%) delta3s=%s(%.1f%%,抬升%+.2f%%) "
+            "[AUCTION_WATCH_RANK] #%02d %s mv=%s gain=%.2f%%->%.2f%% px=%.2f "
+            "open_amt=%s strict_gt_fill=%s(cnt=%d,pct=%.1f%%,ord=%s/%d) "
+            "ge_fill=%s(cnt=%d,pct=%.1f%%) delta3s=%s(pct=%.1f%%,lift=%+.2f%%) "
             "status=%s tag=%s risk_lu=%s max_delay_ms=%s/%s top_orders=[%s]"
             % (
                 rank,
@@ -1574,11 +1583,12 @@ def _finalize_and_report(C):
 
     if candidates:
         summary_items = [
-            "%s[%s,开%.2f%%,溢价成%s/有效成%s/3s增%s]"
+            "%s [%s,open=%.2f%%,lift=%+.2f%%,gt_fill=%s,ge_fill=%s,d3s=%s]"
             % (
                 _stock_label(row["code"], row),
                 row["candidate_tag"],
                 row["final_gain_pct"],
+                row["price_lift_3s_pct"],
                 _format_wan(row["strict_above_filled_amount"]),
                 _format_wan(row["ge_match_filled_amount"]),
                 _format_wan(row["amount_delta_3s"]),
