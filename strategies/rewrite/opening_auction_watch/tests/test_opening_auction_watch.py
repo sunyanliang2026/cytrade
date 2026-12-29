@@ -158,18 +158,20 @@ class OpeningAuctionWatchTests(unittest.TestCase):
             QMT.init(ctx)
 
         self.assertEqual(sorted(QMT._STATIC_UNIVERSE.keys()), ["000001.SZ", "600100.SH"])
-        self.assertEqual(len(ctx.scheduled), 4)
+        self.assertEqual(len(ctx.scheduled), 5)
         self.assertEqual(
             [item["name"] for item in ctx.scheduled],
             [
                 "auction_watch_prewarm",
                 "auction_watch_screen",
+                "auction_watch_stage2",
                 "auction_watch_summary",
                 "auction_watch_cleanup",
             ],
         )
-        self.assertEqual(ctx.scheduled[2]["target_dt"], dt.datetime(2026, 12, 28, 9, 26, 0))
-        self.assertEqual(ctx.scheduled[3]["target_dt"], dt.datetime(2026, 12, 28, 9, 26, 5))
+        self.assertEqual(ctx.scheduled[2]["target_dt"], dt.datetime(2026, 12, 28, 9, 24, 53))
+        self.assertEqual(ctx.scheduled[3]["target_dt"], dt.datetime(2026, 12, 28, 9, 26, 0))
+        self.assertEqual(ctx.scheduled[4]["target_dt"], dt.datetime(2026, 12, 28, 9, 26, 5))
 
     def test_screen_keeps_limit_up_with_unmatched_sell_and_excludes_locked_limit_up(self):
         details = {
@@ -201,11 +203,11 @@ class OpeningAuctionWatchTests(unittest.TestCase):
         # 2 只股票 * 3 个周期 = 6 个订阅
         self.assertEqual(len(ctx.subscriptions), 6)
 
-    def test_cap_to_50_by_virtual_matched_amount(self):
+    def test_cap_to_30_by_virtual_matched_amount(self):
         details = {}
         ticks = {}
         codes = []
-        for idx in range(1, 61):
+        for idx in range(1, 41):
             code = f"{idx:06d}.SZ"
             codes.append(code)
             details[code] = {
@@ -226,13 +228,13 @@ class OpeningAuctionWatchTests(unittest.TestCase):
         with mock.patch.object(QMT, "_now_dt", return_value=dt.datetime(2026, 12, 28, 9, 24, 36)):
             QMT.init(ctx)
 
-        self.assertEqual(len(QMT._WATCH_INSTANCES), 50)
-        # 应保留 000011.SZ ~ 000060.SZ，剔除金额最小的 000001.SZ ~ 000010.SZ
+        self.assertEqual(len(QMT._WATCH_INSTANCES), 30)
+        # 应保留 000011.SZ ~ 000040.SZ，剔除金额最小的 000001.SZ ~ 000010.SZ
         self.assertNotIn("000010.SZ", QMT._WATCH_INSTANCES)
         self.assertIn("000011.SZ", QMT._WATCH_INSTANCES)
-        self.assertIn("000060.SZ", QMT._WATCH_INSTANCES)
+        self.assertIn("000040.SZ", QMT._WATCH_INSTANCES)
         self.assertEqual(QMT._SCREEN_STATS["final_truncated_count"], 10)
-        self.assertEqual(len(ctx.subscriptions), 150)
+        self.assertEqual(len(ctx.subscriptions), 90)
 
     def test_last3s_buyno_matching_out_of_order_multifill_and_sh_fallback(self):
         details = {
@@ -358,7 +360,8 @@ class OpeningAuctionWatchTests(unittest.TestCase):
 
         r0 = results[0]
         self.assertEqual(r0["l2_detail_status"], "ORDER_AND_TX_MATCHED")
-        self.assertEqual(r0["candidate_tag"], "STRICT_ABOVE_FILLED")
+        self.assertEqual(r0["candidate_tag"], "L3S_BIG_GT")
+        self.assertEqual(r0["candidate_grade"], "A")
         self.assertEqual(r0["strict_above_filled_count"], 1)  # 订单 2001 拆两笔只计 1 笔大单
         self.assertAlmostEqual(r0["strict_above_filled_amount"], 2_160_000.0, places=2)
         self.assertEqual(r0["strict_above_order_count"], 3)  # 2001, 2002, 以及无编号 200000*11
@@ -539,16 +542,224 @@ class OpeningAuctionWatchTests(unittest.TestCase):
 
         # 确认核心汇总日志行中数值前后不再使用汉字单位/标签（避免 QMT 日志桥吞首位数字）
         rank_lines = [line for line in self.logs if "[AUCTION_WATCH_RANK]" in line]
-        cand_lines = [line for line in self.logs if "[AUCTION_WATCH_CANDIDATES]" in line]
+        cand_a_lines = [line for line in self.logs if "[AUCTION_WATCH_CANDIDATES_A]" in line]
         self.assertEqual(len(rank_lines), 1)
-        self.assertEqual(len(cand_lines), 1)
+        self.assertEqual(len(cand_a_lines), 1)
         self.assertIn("mv=20.00yi", rank_lines[0])
+        self.assertIn("l1s_big=160.5w(cnt=1)", rank_lines[0])
         self.assertIn("strict_gt_fill=160.5w(cnt=1,pct=16.1%,ord=163.5w/1)", rank_lines[0])
         self.assertIn("ord=163.5w,fill=160.5w,r=100%", rank_lines[0])
-        self.assertIn("gt_fill=160.5w,ge_fill=160.5w", cand_lines[0])
+        self.assertIn("l1s_big=160.5w,l1s_mid=160.5w", cand_a_lines[0])
         for bad_token in ("万", "亿", "笔", "占", "报", "成", "抬升", "增"):
             self.assertNotIn(bad_token, rank_lines[0])
-            self.assertNotIn(bad_token, cand_lines[0])
+            self.assertNotIn(bad_token, cand_a_lines[0])
+
+    def test_stage2_delayed_topup_priority_t1b_lu_watch_and_t2_cap30(self):
+        details = {}
+        ticks = {}
+        codes = []
+
+        # 2 只第一阶段 >+5% (T1_092435)
+        for idx in range(1, 3):
+            code = f"00010{idx}.SZ"
+            codes.append(code)
+            details[code] = {"InstrumentName": f"一梯队{idx}", "PreClose": 10.0, "UpStopPrice": 11.0, "FloatVolume": 200_000_000}
+            ticks[code] = {"bidPrice": [10.60, 0], "askPrice": [10.60, 0], "bidVol": [3000, 10], "askVol": [3000, 0]}
+
+        # 9 只封死一字板（在 09:24:53 第二阶段应最多入选 6 只，按匹配额高优先）
+        for idx in range(1, 10):
+            code = f"0002{idx:02d}.SZ"
+            codes.append(code)
+            details[code] = {"InstrumentName": f"一字板{idx}", "PreClose": 10.0, "UpStopPrice": 11.0, "FloatVolume": 200_000_000}
+            ticks[code] = {"bidPrice": [11.00, 0], "askPrice": [11.00, 0], "bidVol": [idx * 100, 5000], "askVol": [idx * 100, 0]}
+
+        # 30 只 +2% ~ +5%（在 09:24:53 第二阶段补满剩余名额，按匹配额降序）
+        for idx in range(1, 31):
+            code = f"0003{idx:02d}.SZ"
+            codes.append(code)
+            details[code] = {"InstrumentName": f"二梯队{idx}", "PreClose": 10.0, "UpStopPrice": 11.0, "FloatVolume": 200_000_000}
+            ticks[code] = {"bidPrice": [10.30, 0], "askPrice": [10.30, 0], "bidVol": [idx * 50, 10], "askVol": [idx * 50, 0]}
+
+        ctx = FakeContext(sectors={"沪深A股": codes}, details=details, full_ticks=ticks)
+        # 09:24:35 第一阶段只订阅 T1 的 2 只
+        with mock.patch.object(QMT, "_now_dt", return_value=dt.datetime(2026, 12, 29, 9, 24, 35)):
+            QMT.init(ctx)
+        self.assertEqual(len(QMT._WATCH_INSTANCES), 2)
+        self.assertEqual(QMT._WATCH_INSTANCES["000101.SZ"]["pool_tier"], "T1_092435")
+
+        # 09:24:35 -> 09:24:53 之间：000301.SZ 突然冲上 +6%（晋升 T1B），000201.SZ 漏出未匹配卖单（晋升 T1B）
+        ctx.full_ticks["000301.SZ"] = {"bidPrice": [10.60, 0], "askPrice": [10.60, 0], "bidVol": [4000, 10], "askVol": [4000, 0]}
+        ctx.full_ticks["000201.SZ"] = {"bidPrice": [11.00, 0], "askPrice": [11.00, 0], "bidVol": [2000, 0], "askVol": [2000, 500]}
+
+        with mock.patch.object(QMT, "_now_dt", return_value=dt.datetime(2026, 12, 29, 9, 24, 53)):
+            QMT._run_stage2_topup_and_subscribe(ctx)
+
+        # 总数应精确补满至 30 只：T1(2) + T1B(2) + LU_WATCH(6) + T2(20) = 30
+        self.assertEqual(len(QMT._WATCH_INSTANCES), 30)
+        self.assertEqual(QMT._SCREEN_STATS["stage2_t1b_count"], 2)
+        self.assertEqual(QMT._SCREEN_STATS["stage2_lu_watch_count"], 6)
+        self.assertEqual(QMT._SCREEN_STATS["stage2_t2_count"], 20)
+        self.assertEqual(QMT._WATCH_INSTANCES["000301.SZ"]["pool_tier"], "T1B_092453")
+        self.assertEqual(QMT._WATCH_INSTANCES["000201.SZ"]["pool_tier"], "T1B_092453")
+        # 封死一字中剩余 8 只（000202~000209），按匹配额高保留 000204~000209，剔除 000203
+        self.assertNotIn("000203.SZ", QMT._WATCH_INSTANCES)
+        self.assertIn("000204.SZ", QMT._WATCH_INSTANCES)
+        self.assertIn("000209.SZ", QMT._WATCH_INSTANCES)
+        self.assertEqual(QMT._WATCH_INSTANCES["000209.SZ"]["pool_tier"], "LU_WATCH_092453")
+        # T2 剩余 29 只（000302~000330），保留最大的 20 只（000311~000330），剔除 000310
+        self.assertNotIn("000310.SZ", QMT._WATCH_INSTANCES)
+        self.assertIn("000311.SZ", QMT._WATCH_INSTANCES)
+        self.assertEqual(QMT._WATCH_INSTANCES["000330.SZ"]["pool_tier"], "T2_092453")
+
+    def test_lu_break_hook_still_locked_anti_split_ab_grading_and_observe_only_sell(self):
+        details = {
+            "002520.SZ": {"InstrumentName": "日发测试", "PreClose": 10.0, "UpStopPrice": 11.0, "FloatVolume": 500_000_000},  # 50 亿
+            "003016.SZ": {"InstrumentName": "欣贺测试", "PreClose": 10.0, "UpStopPrice": 11.0, "FloatVolume": 250_000_000},  # 25 亿
+            "605566.SH": {"InstrumentName": "福莱测试", "PreClose": 10.0, "UpStopPrice": 11.0, "FloatVolume": 320_000_000},  # 32 亿
+            "000801.SZ": {"InstrumentName": "拐头一字", "PreClose": 10.0, "UpStopPrice": 11.0, "FloatVolume": 300_000_000},  # 30 亿
+            "000802.SZ": {"InstrumentName": "死封一字", "PreClose": 10.0, "UpStopPrice": 11.0, "FloatVolume": 300_000_000},  # 30 亿
+        }
+        ticks = {
+            "002520.SZ": {"bidPrice": [11.00, 0], "askPrice": [11.00, 0], "bidVol": [10000, 0], "askVol": [10000, 500]},  # T1 涨停有卖单
+            "003016.SZ": {"bidPrice": [10.90, 0], "askPrice": [10.90, 0], "bidVol": [5000, 50], "askVol": [5000, 0]},     # T1
+            "605566.SH": {"bidPrice": [10.65, 0], "askPrice": [10.65, 0], "bidVol": [2000, 20], "askVol": [2000, 0]},     # T1
+            "000801.SZ": {"bidPrice": [11.00, 0], "askPrice": [11.00, 0], "bidVol": [8000, 2000], "askVol": [8000, 0]},   # Stage2 LU_WATCH
+            "000802.SZ": {"bidPrice": [11.00, 0], "askPrice": [11.00, 0], "bidVol": [2000, 90000], "askVol": [2000, 0]},  # Stage2 LU_WATCH
+        }
+        ctx = FakeContext(sectors={"沪深A股": list(details.keys())}, details=details, full_ticks=ticks)
+        with mock.patch.object(QMT, "_now_dt", return_value=dt.datetime(2026, 12, 29, 9, 24, 35)):
+            QMT.init(ctx)
+        with mock.patch.object(QMT, "_now_dt", return_value=dt.datetime(2026, 12, 29, 9, 24, 53)):
+            QMT._run_stage2_topup_and_subscribe(ctx)
+
+        self.assertEqual(len(QMT._WATCH_INSTANCES), 5)
+
+        # 1) 002520.SZ：最后 1 秒有大卖单（600w）砸盘，同时有最后 1 秒 200w 大买单硬接 + 开盘 5000w -> 卖单仅观测，仍为 A 级 + lu_hook=Y
+        ctx.emit("002520.SZ", "l2order", {
+            "002520.SZ": [
+                {"time": "20261229092459960", "entrustNo": "B1", "entrustDirection": "B", "price": 10.80, "volume": 200000},
+                {"time": "20261229092459950", "entrustNo": "S1", "entrustDirection": "S", "price": 10.00, "volume": 600000},
+            ]
+        })
+        ctx.emit("002520.SZ", "l2transaction", {
+            "002520.SZ": [
+                {"time": "20261229092500100", "tradeIndex": 1, "buyNo": "B1", "sellNo": "S1", "tradeFlag": 2, "price": 10.55, "volume": 200000},
+                {"time": "20261229092500100", "tradeIndex": 2, "buyNo": "B99", "sellNo": "S1", "tradeFlag": 2, "price": 10.55, "volume": 400000},
+            ]
+        })
+        ctx.emit("002520.SZ", "l2quote", {
+            "002520.SZ": {
+                "time": "20261229092501000", "open": 10.55, "lastPrice": 10.55,
+                "amount": 50_000_000.0, "bidPrice": [10.55], "askPrice": [10.56],
+            }
+        })
+
+        # 2) 003016.SZ：防拆单测试——最后 1 秒连续 5 笔 50w 涨停价买单（单笔 <100w，合计 250w >= 200w）-> L1S_SPLIT_GT + A 级
+        orders_split = []
+        txs_split = []
+        for k in range(1, 6):
+            orders_split.append({
+                "time": f"20261229092459{k}00", "entrustNo": f"SP{k}",
+                "entrustDirection": "1", "price": 11.00, "volume": 50000,  # 每笔 55w
+            })
+            txs_split.append({
+                "time": "20261229092500100", "tradeIndex": 10 + k,
+                "buyNo": f"SP{k}", "sellNo": f"SS{k}", "tradeFlag": 2,
+                "price": 10.95, "volume": 50000,  # 每笔实成 54.75w，5 笔共 273.75w
+            })
+        ctx.emit("003016.SZ", "l2order", {"003016.SZ": orders_split})
+        ctx.emit("003016.SZ", "l2transaction", {"003016.SZ": txs_split})
+        ctx.emit("003016.SZ", "l2quote", {
+            "003016.SZ": {
+                "time": "20261229092501000", "open": 10.95, "lastPrice": 10.95,
+                "amount": 21_000_000.0, "bidPrice": [10.95], "askPrice": [10.96],
+            }
+        })
+
+        # 3) 605566.SH：薄盘（600w，换手 0.19%）+ 回落到 +3.2% -> 虽有 150w 大单，但分级为 B
+        ctx.emit("605566.SH", "l2order", {
+            "605566.SH": {
+                "time": "20261229092459600", "entrustNo": "FL1",
+                "entrustDirection": "B", "price": 10.60, "volume": 150000,
+            }
+        })
+        ctx.emit("605566.SH", "l2transaction", {
+            "605566.SH": {
+                "time": "20261229092500200", "tradeIndex": 21,
+                "buyNo": "FL1", "sellNo": "FS1", "tradeFlag": 2, "price": 10.32, "volume": 150000,
+            }
+        })
+        ctx.emit("605566.SH", "l2quote", {
+            "605566.SH": {
+                "time": "20261229092501000", "open": 10.32, "lastPrice": 10.32,
+                "amount": 6_000_000.0, "bidPrice": [10.32], "askPrice": [10.33],
+            }
+        })
+
+        # 4) 000801.SZ：一直在涨停板（LU_WATCH），09:24:58 掉到 +6.0%，09:25:00 拐头回到 +7.5% -> LU_BREAK_HOOK + A 级
+        ctx.emit("000801.SZ", "l2quote", {
+            "000801.SZ": {
+                "time": "20261229092458500",
+                "bidPrice": [10.60, 0], "askPrice": [10.60, 0],
+                "bidVol": [10000, 0], "askVol": [10000, 200],
+            }
+        })
+        ctx.emit("000801.SZ", "l2quote", {
+            "000801.SZ": {
+                "time": "20261229092501000", "open": 10.75, "lastPrice": 10.75,
+                "amount": 25_000_000.0, "bidPrice": [10.75], "askPrice": [10.76],
+            }
+        })
+
+        # 5) 000802.SZ：全程封死一字直到 09:25 仍无卖一 -> STILL_LOCKED_LU，不入 A/B 候选
+        ctx.emit("000802.SZ", "l2quote", {
+            "000802.SZ": {
+                "time": "20261229092501000", "open": 11.00, "lastPrice": 11.00,
+                "amount": 5_000_000.0, "bidPrice": [11.00], "askPrice": [0.0],
+                "bidVol": [90000], "askVol": [0],
+            }
+        })
+
+        with mock.patch.object(QMT, "_now_dt", return_value=dt.datetime(2026, 12, 29, 9, 26, 0)):
+            results = QMT._finalize_and_report(ctx)
+
+        by_code = {row["code"]: row for row in results}
+
+        # 002520.SZ: A 级，卖方 633w 仅观测不影响评级，lu_hook=True
+        r_rf = by_code["002520.SZ"]
+        self.assertEqual(r_rf["candidate_grade"], "A")
+        self.assertEqual(r_rf["candidate_tag"], "L1S_BIG_GT")
+        self.assertTrue(r_rf["lu_break_hook"])
+        self.assertAlmostEqual(r_rf["l1s_sell_filled_amount"], 10.55 * 600000, places=2)
+
+        # 003016.SZ: 拆单抢筹 + 涨停价扫货，A 级
+        r_xh = by_code["003016.SZ"]
+        self.assertEqual(r_xh["candidate_grade"], "A")
+        self.assertEqual(r_xh["candidate_tag"], "L1S_SPLIT_GT")
+        self.assertEqual(r_xh["l1s_gt_filled_count"], 0)
+        self.assertEqual(r_xh["l1s_mid_gt_filled_count"], 5)
+        self.assertAlmostEqual(r_xh["l1s_mid_gt_filled_amount"], 10.95 * 250000, places=2)
+        self.assertAlmostEqual(r_xh["l1s_lu_filled_amount"], 10.95 * 250000, places=2)
+        self.assertGreater(r_xh["l1s_avg_prem_pct"], 0.4)
+
+        # 605566.SH: 薄盘 + 回落，降为 B 级
+        r_fl = by_code["605566.SH"]
+        self.assertEqual(r_fl["candidate_grade"], "B")
+        self.assertEqual(r_fl["candidate_tag"], "L1S_BIG_GT")
+
+        # 000801.SZ: 封死一字最后 1 秒开板并拐头 +1.5%，A 级 LU_BREAK_HOOK
+        r_hook = by_code["000801.SZ"]
+        self.assertEqual(r_hook["candidate_grade"], "A")
+        self.assertEqual(r_hook["candidate_tag"], "LU_BREAK_HOOK")
+        self.assertTrue(r_hook["lu_break_hook"])
+        self.assertAlmostEqual(r_hook["hook_pct"], 1.5, places=4)
+
+        # 000802.SZ: 仍封死一字 -> STILL_LOCKED_LU，排在最后
+        r_lock = by_code["000802.SZ"]
+        self.assertTrue(r_lock["still_locked_lu"])
+        self.assertEqual(r_lock["candidate_tag"], "STILL_LOCKED_LU")
+        self.assertEqual(r_lock["candidate_grade"], "")
+        self.assertEqual(results[-1]["code"], "000802.SZ")
 
 
 if __name__ == "__main__":

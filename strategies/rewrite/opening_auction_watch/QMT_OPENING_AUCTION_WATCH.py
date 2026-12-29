@@ -1,34 +1,39 @@
 # coding: gbk
-"""大QMT内置 Python 集合竞价高开筛选与尾盘3秒L2抢筹观察模型。
+"""大QMT内置 Python 集合竞价分层筛选与最后1秒L2主力抢筹观察模型（v2）。
 
 定位与约束：
 1. 纯观察分析模型，不绑定交易账户，不调用任何下单/撤单接口。
 2. 不读写任何本地指定文件，全部过程与汇总结果均通过 print 写入大QMT日志。
-3. 严格单线程事件循环设计（init / handlebar / stop + schedule_run），不创建线程，不使用 sleep。
-4. 目标运行环境：大QMT 内置 Python 3.12（仅使用标准库）。
+3. 数值指标与单位统一采用纯 ASCII（yi/w/pct/to/lift/hook），仅股票名保留中文，
+   彻底避免大QMT日志桥按 GBK/UTF-8 混解吞掉数字首位。
+4. 严格单线程事件循环设计（init / handlebar / stop + schedule_run），不创建线程，不使用 sleep。
+5. 目标运行环境：大QMT 内置 Python 3.12（仅使用标准库）。
 
 核心流程：
 1. 盘前启动（init）：
-   - 读取沪深主板股票，剔除 ST/*ST/退市/显式停牌标的；
-   - 按盘前昨收价 * 流通股本 <= 100 亿锁定静态底池，并打印样本供核对股本单位。
-2. 09:24:15 预热扫描（可选诊断，不订阅）：
-   - 对静态底池执行一次 get_full_tick，打印耗时和当前 >5% 候选数。
-3. 09:24:35 最终筛选定池（确保 09:24:40 前完成）：
-   - 取 09:24:35 最新竞价虚拟撮合价，保留高开严格大于 5% 的标的；
-   - 剔除封死一字涨停（涨停价且无未匹配卖单 askVol[1] <= 0）；
-   - 保留涨停价但仍有未匹配卖单（askVol[1] > 0，有开板可能）的标的；
-   - 若超过 50 只，按 09:24:35 竞价虚拟匹配成交额降序截断前 50 只；
-   - 立即对入选小池订阅 l2quote / l2order / l2transaction。
-4. 09:24:57.000 ~ 09:25:00.000 最后 3 秒采样 + 09:25:00 ~ 09:26:00 延时消化尾窗：
-   - 缓存事件时间落在 09:24:57.000 ~ 09:25:00.000 的买方委托（允许回调晚到）；
-   - 缓存事件时间落在 09:25:00.000 ~ 09:26:00.000 的开盘集合竞价逐笔成交（剔除撤单）；
-   - 记录 09:24:57 前后与 09:25 撮合后的 l2quote 盘口，兼顾沪市可能缺少竞价期 l2order 的情况。
-5. 09:26:00 统一汇总输出：
-   - 以 09:25 撮合结果确认最终撮合价与开盘成交额（缺失时用一次 get_full_tick 兜底）；
-   - 通过 l2transaction.buyNo 与最后 3 秒买方委托号精准关联，统计 >100万 买单的
-     严格溢价已成交（报价 > 最终撮合价）与有效大单已成交（报价 >= 最终撮合价）；
-   - 输出 [AUCTION_WATCH_SUMMARY] / [AUCTION_WATCH_RANK] / [AUCTION_WATCH_CANDIDATES]。
-6. 09:26:05 自动退订全部 L2 订阅并清理定时器，避免 09:30 开盘后影响同机实盘策略。
+   - 读取沪深主板股票，剔除 ST/*ST/退市 及 InstrumentStatus > 0（连续停牌天数）标的；
+   - 按盘前昨收价 * 流通股本 <= 100 亿锁定静态底池，打印 5 只样本核对股本单位。
+2. 09:24:15 预热扫描（仅测耗时，不订阅）。
+3. 两阶段定池与 L2 订阅（总上限 30 只）：
+   - 第一阶段（09:24:35，09:24:40 前完成）：
+     锁定高开 > +5% 且非封死一字（保留涨停带未匹配卖单）的标的并立即订阅 L2。
+   - 第二阶段延迟补池（09:24:53，临近最后 1 秒更准确）：
+     对未订阅标的再扫一次，按优先级补满至 30 只：
+       (1) 新冲上 > +5% 或刚漏出未匹配卖单的涨停股（T1B_092453）；
+       (2) 最可能尾盘开板的封死一字板（LU_WATCH_092453，最多 6 个名额，按匹配额降序），
+           用于捕捉“一直在涨停板、最后 1 秒开板回落又拐头”的形态；
+       (3) +2% < 涨幅 <= +5% 按 09:24:53 虚拟匹配额降序补满（T2_092453），
+           用于捕捉盘前潜伏、最后 1 秒偷袭拉升的标的。
+4. 09:24:53 ~ 09:25:00 轨迹跟踪 + 09:24:59 ~ 09:25:00 最后 1 秒重点采样 + 09:25:00 ~ 09:26:00 延时消化尾窗：
+   - 缓存 09:24:57 ~ 09:25:00 买单与卖单（允许回调延迟到达）；
+   - 缓存 09:25:00 ~ 09:26:00 集合竞价逐笔成交（剔除撤单，按 tradeIndex 去重，
+     同步按 buyNo 与 sellNo 聚合）；
+   - 记录 09:24:53 ~ 09:25:00 盘口最低虚拟价 tail_min_price 以量化尾盘拐头 hook_pct。
+5. 09:26:00 统一关联与 A/B 分级榜单输出：
+   - 输出最后 1 秒单笔 >100w 溢价实成、防拆单 >=30w 溢价实成合计、全部溢价实成、
+     涨停价扫货实成、平均溢价率、开盘额与竞价换手率、LU_BREAK_HOOK 尾盘拐头标记，
+     以及纯观测字段 l1s_sell_fill（卖方压价实成，不参与筛选/排序）。
+6. 09:26:05 自动退订全部 L2 订阅并清理定时器，确保 09:30 开盘后零干扰。
 """
 
 import datetime as _dt
@@ -49,23 +54,40 @@ MAIN_BOARD_PREFIXES = ("000", "001", "002", "003", "600", "601", "603", "605")
 MAX_FLOAT_MARKET_CAP = 10_000_000_000.0  # 100 亿元
 UNIVERSE_SAMPLE_LOG_COUNT = 5
 
-# 09:24:35 竞价动态筛选条件（在 09:24:40 前完成）
-MIN_OPEN_GAIN = 0.05  # 严格大于 +5%
-EXCLUDE_LOCKED_LIMIT_UP = True  # 剔除无未匹配卖单的封死一字涨停
+# 两阶段竞价筛选条件
+TIER1_MIN_OPEN_GAIN = 0.05  # 第一梯队：严格大于 +5%
+MIN_OPEN_GAIN = TIER1_MIN_OPEN_GAIN  # 兼容旧常量名
+TIER2_MIN_OPEN_GAIN = 0.02  # 第二梯队补池下限：严格大于 +2%
+EXCLUDE_LOCKED_LIMIT_UP = True  # 第一阶段剔除封死一字，第二阶段按小配额纳观
 KEEP_LIMIT_UP_WITH_UNMATCHED_SELL = True  # 保留涨停价但仍有未匹配卖单（可能开板）
-MAX_WATCH_STOCKS = 50
+MAX_WATCH_STOCKS = 30
+MAX_LOCKED_LIMIT_UP_WATCH = 6   # 第二阶段最多为封死一字预留 6 个名额抓尾盘开板拐头
 FULL_TICK_BATCH_SIZE = 500
 L2_SUBSCRIBE_PERIODS = ("l2quote", "l2order", "l2transaction")
 
-# 最后 3 秒大单主动买入统计口径
-LARGE_ORDER_MIN_AMOUNT = 1_000_000.0  # 严格大于 100 万元
+# 最后 1 秒 / 3 秒大单与防拆单统计口径
+LARGE_ORDER_MIN_AMOUNT = 1_000_000.0        # 单笔大单：严格大于 100 万
+MID_ORDER_MIN_AMOUNT = 300_000.0            # 防拆单中大单：单笔 >= 30 万
+SPLIT_ORDER_TOTAL_MIN_AMOUNT = 2_000_000.0  # 拆单/涨停扫货触发线：最后 1 秒合计实成 >= 200 万
 TOP_MATCHED_ORDERS_PER_STOCK = 3
+
+# A/B 精选分级参考线（仅用于日志分级高亮，不隐藏完整榜单）
+GRADE_A_MIN_OPEN_AMOUNT = 15_000_000.0  # 1500 万
+GRADE_A_MIN_TURNOVER = 0.003            # 0.30% 竞价换手率
+GRADE_A_MIN_FINAL_GAIN = 0.045          # 最终开盘涨幅 >= +4.5%
 
 # 关键时间节点（本地交易日时钟）
 PREWARM_SCAN_HMS = (9, 24, 15)
-FINAL_SCREEN_HMS = (9, 24, 35)
-SCREEN_DEADLINE_HMS = (9, 24, 40)
-FINAL_WINDOW_START_SECONDS = 9 * 3600 + 24 * 60 + 57.0  # 09:24:57.000
+STAGE1_SCREEN_HMS = (9, 24, 35)
+FINAL_SCREEN_HMS = STAGE1_SCREEN_HMS  # 兼容旧常量名
+STAGE1_DEADLINE_HMS = (9, 24, 40)
+SCREEN_DEADLINE_HMS = STAGE1_DEADLINE_HMS
+STAGE2_TOPUP_HMS = (9, 24, 53)
+STAGE2_DEADLINE_HMS = (9, 24, 57)
+
+TAIL_TRACK_START_SECONDS = 9 * 3600 + 24 * 60 + 53.0    # 09:24:53.000
+FINAL_WINDOW_START_SECONDS = 9 * 3600 + 24 * 60 + 57.0  # 09:24:57.000（最后 3 秒）
+FINAL_1S_START_SECONDS = 9 * 3600 + 24 * 60 + 59.0      # 09:24:59.000（最后 1 秒）
 FINAL_WINDOW_END_SECONDS = 9 * 3600 + 25 * 60 + 0.0     # 09:25:00.000
 AUCTION_TX_START_SECONDS = 9 * 3600 + 25 * 60 + 0.0     # 09:25:00.000
 AUCTION_TX_END_SECONDS = 9 * 3600 + 26 * 60 + 0.0       # 09:26:00.000
@@ -97,6 +119,7 @@ _SCREEN_STATS = {}      # funnel counters & screening diagnostics
 
 _PREWARM_DONE = False
 _SCREEN_DONE = False
+_STAGE2_DONE = False
 _SUMMARY_DONE = False
 _CLEANUP_DONE = False
 _FIELD_SAMPLES_LOGGED = {"l2order": False, "l2transaction": False}
@@ -117,6 +140,15 @@ def _now_epoch():
 
 def _hms_to_seconds(hms):
     return hms[0] * 3600.0 + hms[1] * 60.0 + float(hms[2])
+
+
+def _dt_to_seconds(stamp):
+    return (
+        stamp.hour * 3600.0
+        + stamp.minute * 60.0
+        + stamp.second
+        + stamp.microsecond / 1_000_000.0
+    )
 
 
 def _today_target_dt(hms, base_dt=None):
@@ -210,7 +242,7 @@ def _is_excluded_name(name):
 def _is_explicitly_suspended(detail):
     status = _field(detail, "InstrumentStatus", "instrumentStatus", "status")
     if status is not None:
-        # 光大 QMT 实测 InstrumentStatus > 0 表示连续停牌天数（0 为正常，-1 为特殊状态交由盘口过滤）
+        # 光大 QMT 实测 InstrumentStatus > 0 表示连续停牌天数（0 为正常，-1 交由盘口过滤）
         try:
             status_num = float(status)
             if math.isfinite(status_num) and status_num > 0.0:
@@ -237,8 +269,7 @@ def _normalize_order_id(value):
     if text.endswith(".0") and text[:-2].isdigit():
         text = text[:-2]
     if text.isdigit():
-        stripped = text.lstrip("0")
-        return stripped  # 全 0 视作无效委托号，避免误匹配
+        return text.lstrip("0")  # 全 0 视作无效编号，避免误匹配
     return text
 
 
@@ -286,12 +317,7 @@ def _event_seconds(value):
     if value is None:
         return None
     if isinstance(value, _dt.datetime):
-        return (
-            value.hour * 3600.0
-            + value.minute * 60.0
-            + value.second
-            + value.microsecond / 1_000_000.0
-        )
+        return _dt_to_seconds(value)
     text = str(value).strip()
     if not text:
         return None
@@ -314,24 +340,12 @@ def _event_seconds(value):
     if len(digits) == 10:
         try:
             frac = float("0." + frac_digits) if frac_digits else 0.0
-            stamp = _dt.datetime.fromtimestamp(int(digits) + frac)
-            return (
-                stamp.hour * 3600.0
-                + stamp.minute * 60.0
-                + stamp.second
-                + stamp.microsecond / 1_000_000.0
-            )
+            return _dt_to_seconds(_dt.datetime.fromtimestamp(int(digits) + frac))
         except Exception:
             return None
     if len(digits) == 13:
         try:
-            stamp = _dt.datetime.fromtimestamp(int(digits) / 1000.0)
-            return (
-                stamp.hour * 3600.0
-                + stamp.minute * 60.0
-                + stamp.second
-                + stamp.microsecond / 1_000_000.0
-            )
+            return _dt_to_seconds(_dt.datetime.fromtimestamp(int(digits) / 1000.0))
         except Exception:
             return None
 
@@ -435,6 +449,15 @@ def _is_buy_order(source):
     return direction in ("B", "BUY", "1", "49", "买", "买入")
 
 
+def _is_sell_order(source):
+    if _is_cancel_order(source):
+        return False
+    direction = str(
+        _field(source, "entrustDirection", "entrust_direction", "direction", "side") or ""
+    ).strip().upper()
+    return direction in ("S", "SELL", "2", "50", "卖", "卖出")
+
+
 def _is_cancel_transaction(source):
     trade_flag = str(
         _field(source, "tradeFlag", "trade_flag", "flag", "execType") or ""
@@ -457,18 +480,7 @@ def _order_amount(price, volume, reported_amount=None):
 
 
 def _parse_auction_book(source, pre_close=None):
-    """解析集合竞价盘口，返回统一结构。
-
-    集合竞价同价盘口约定（A 股手数单位 = 100 股）：
-      bidPrice[0] == askPrice[0] > 0:
-        virtual_price = bidPrice[0]
-        matched_vol_lots = min(bidVol[0], askVol[0])
-        unmatched_buy_lots = bidVol[1]
-        unmatched_sell_lots = askVol[1]
-    一字涨停卖盘为 0 时：
-      bidPrice[0] > 0, askPrice[0] == 0:
-        virtual_price = bidPrice[0], matched_vol_lots = 0, unmatched_sell_lots = 0
-    """
+    """解析集合竞价盘口，返回统一结构。"""
     bid_prices = _field(source, "bidPrice", "bid_price")
     ask_prices = _field(source, "askPrice", "ask_price")
     bid_vols = _field(source, "bidVol", "bidVolume", "bid_vol")
@@ -554,8 +566,16 @@ def _parse_auction_book(source, pre_close=None):
     }
 
 
-def _evaluate_screen_candidate(static_item, tick_payload):
-    """评估单只静态底池股票在 09:24:35 是否入选小池。"""
+def _classify_screen_candidate(static_item, tick_payload):
+    """对单只静态底池股票进行分档分类。
+
+    返回 (bucket, book)，bucket 取值：
+      - "no_auction_price"
+      - "gain_le_tier2"       (<= +2%)
+      - "tier2"               (+2% < gain <= +5%)
+      - "tier1"               (gain > +5% 且非封死一字，含涨停带未匹配卖单)
+      - "locked_limit_up"     (涨停价且无未匹配卖单)
+    """
     pre_close = static_item["pre_close"]
     limit_up = static_item["limit_up"]
     book = _parse_auction_book(tick_payload, pre_close=pre_close)
@@ -563,19 +583,31 @@ def _evaluate_screen_candidate(static_item, tick_payload):
     gain = book["gain"]
 
     if not virtual_price or gain is None:
-        return False, "no_auction_price", book
-    if gain <= MIN_OPEN_GAIN + GAIN_EPSILON:
-        return False, "gain_le_5pct", book
+        return "no_auction_price", book
 
     at_limit_up = bool(limit_up and virtual_price >= limit_up - PRICE_EPSILON)
     has_unmatched_sell = bool(book["unmatched_sell_lots"] > 0.0)
-    if at_limit_up and EXCLUDE_LOCKED_LIMIT_UP:
-        if not (KEEP_LIMIT_UP_WITH_UNMATCHED_SELL and has_unmatched_sell):
-            return False, "locked_limit_up", book
-
     book["at_limit_up"] = at_limit_up
     book["limit_up_open_risk"] = bool(at_limit_up and has_unmatched_sell)
-    return True, "selected", book
+    book["is_locked_limit_up"] = bool(at_limit_up and not has_unmatched_sell)
+
+    if gain <= TIER2_MIN_OPEN_GAIN + GAIN_EPSILON:
+        return "gain_le_tier2", book
+    if gain <= TIER1_MIN_OPEN_GAIN + GAIN_EPSILON:
+        return "tier2", book
+    if book["is_locked_limit_up"] and EXCLUDE_LOCKED_LIMIT_UP:
+        return "locked_limit_up", book
+    return "tier1", book
+
+
+def _evaluate_screen_candidate(static_item, tick_payload):
+    """第一阶段（> +5% 且非封死一字）筛选兼容辅助函数。"""
+    bucket, book = _classify_screen_candidate(static_item, tick_payload)
+    if bucket == "tier1":
+        return True, "selected", book
+    if bucket in ("gain_le_tier2", "tier2"):
+        return False, "gain_le_5pct", book
+    return False, bucket, book
 
 
 # ======================== 盘前静态底池构建 ========================
@@ -583,7 +615,7 @@ def _evaluate_screen_candidate(static_item, tick_payload):
 def _fetch_sector_codes(C):
     getter = getattr(C, "get_stock_list_in_sector", None)
     if not callable(getter):
-        _log("[AUCTION_WATCH_ERROR] ContextInfo 缺少 get_stock_list_in_sector 接口")
+        _log("[AUCTION_WATCH_ERROR] ContextInfo missing get_stock_list_in_sector")
         return []
     for sector in SECTOR_CANDIDATES:
         try:
@@ -732,12 +764,12 @@ def _build_static_universe(C):
     return len(_STATIC_UNIVERSE)
 
 
-# ======================== 竞价批量快照与定池 ========================
+# ======================== 竞价批量快照与两阶段定池 ========================
 
 def _fetch_full_ticks_batched(C, codes, batch_size=FULL_TICK_BATCH_SIZE):
     getter = getattr(C, "get_full_tick", None)
     if not callable(getter):
-        _log("[AUCTION_WATCH_ERROR] ContextInfo 缺少 get_full_tick 接口")
+        _log("[AUCTION_WATCH_ERROR] ContextInfo missing get_full_tick")
         return {}
     result = {}
     step = max(1, int(batch_size or 500))
@@ -758,71 +790,95 @@ def _fetch_full_ticks_batched(C, codes, batch_size=FULL_TICK_BATCH_SIZE):
     return result
 
 
-def _scan_static_universe(C, tag="final"):
-    codes = sorted(_STATIC_UNIVERSE.keys())
+def _scan_codes_bucketed(C, codes, tag="stage1"):
     started = time.monotonic()
     ticks = _fetch_full_ticks_batched(C, codes)
     tick_ms = (time.monotonic() - started) * 1000.0
 
-    matched = []
-    reasons = {
+    buckets = {
+        "tier1": [],
+        "locked_limit_up": [],
+        "tier2": [],
+    }
+    counts = {
         "missing_tick": 0,
         "no_auction_price": 0,
-        "gain_le_5pct": 0,
+        "gain_le_tier2": 0,
+        "tier2": 0,
+        "tier1": 0,
+        "tier1_limit_up_open_risk": 0,
         "locked_limit_up": 0,
-        "selected": 0,
-        "selected_limit_up_open_risk": 0,
     }
 
     for code in codes:
         static_item = _STATIC_UNIVERSE[code]
         tick_payload = ticks.get(code)
         if not tick_payload:
-            reasons["missing_tick"] += 1
+            counts["missing_tick"] += 1
             continue
-        ok, reason, book = _evaluate_screen_candidate(static_item, tick_payload)
-        if not ok:
-            reasons[reason] = reasons.get(reason, 0) + 1
-            continue
-        reasons["selected"] += 1
-        if book.get("limit_up_open_risk"):
-            reasons["selected_limit_up_open_risk"] += 1
-        matched.append({
-            "code": code,
-            "static": static_item,
-            "book": book,
-        })
+        bucket, book = _classify_screen_candidate(static_item, tick_payload)
+        counts[bucket] = counts.get(bucket, 0) + 1
+        if bucket in buckets:
+            if bucket == "tier1" and book.get("limit_up_open_risk"):
+                counts["tier1_limit_up_open_risk"] += 1
+            buckets[bucket].append({
+                "code": code,
+                "static": static_item,
+                "book": book,
+            })
 
-    matched.sort(
+    buckets["tier1"].sort(
         key=lambda item: (
             -float(item["book"].get("matched_amount") or 0.0),
             -float(item["book"].get("gain") or 0.0),
             item["code"],
         )
     )
+    # 封死一字板按已匹配额高、未匹配买单薄优先（最容易尾盘松动开板）
+    buckets["locked_limit_up"].sort(
+        key=lambda item: (
+            -float(item["book"].get("matched_amount") or 0.0),
+            float(item["book"].get("unmatched_buy_amount") or 0.0),
+            item["code"],
+        )
+    )
+    buckets["tier2"].sort(
+        key=lambda item: (
+            -float(item["book"].get("matched_amount") or 0.0),
+            -float(item["book"].get("gain") or 0.0),
+            item["code"],
+        )
+    )
+
     total_ms = (time.monotonic() - started) * 1000.0
     _log(
-        "[AUCTION_WATCH_SCAN_%s] universe=%d ticks=%d matched=%d "
-        "(limit_up_open_risk=%d) locked_limit_up_dropped=%d "
-        "tick_ms=%.1f total_ms=%.1f"
+        "[AUCTION_WATCH_SCAN_%s] scanned=%d ticks=%d tier1=%d(risk_lu=%d) "
+        "locked_lu=%d tier2=%d tick_ms=%.1f total_ms=%.1f"
         % (
             tag.upper(),
             len(codes),
             len(ticks),
-            len(matched),
-            reasons["selected_limit_up_open_risk"],
-            reasons["locked_limit_up"],
+            counts["tier1"],
+            counts["tier1_limit_up_open_risk"],
+            counts["locked_limit_up"],
+            counts["tier2"],
             tick_ms,
             total_ms,
         )
     )
-    return matched, reasons, total_ms
+    return buckets, counts, total_ms
 
 
-def _new_watch_instance(candidate):
+def _new_watch_instance(candidate, pool_tier="T1_092435", screen_sec=None):
     static_item = candidate["static"]
     book = candidate["book"]
     code = candidate["code"]
+    at_limit_up = bool(book.get("at_limit_up"))
+    initial_tail_min = (
+        book["virtual_price"]
+        if (screen_sec is not None and screen_sec >= TAIL_TRACK_START_SECONDS - PRICE_EPSILON)
+        else None
+    )
     return {
         "code": code,
         "name": static_item["name"],
@@ -830,12 +886,17 @@ def _new_watch_instance(candidate):
         "limit_up": static_item["limit_up"],
         "float_volume": static_item["float_volume"],
         "float_mv": static_item["float_mv"],
+        "pool_tier": pool_tier,
         "screen_price": book["virtual_price"],
         "screen_gain": book["gain"],
         "screen_matched_amount": book["matched_amount"],
         "screen_unmatched_sell_lots": book["unmatched_sell_lots"],
         "screen_unmatched_sell_amount": book["unmatched_sell_amount"],
         "screen_limit_up_open_risk": bool(book.get("limit_up_open_risk")),
+        "screen_was_locked_lu": bool(book.get("is_locked_limit_up")),
+        "ever_at_limit_up": at_limit_up,
+        "tail_min_price": initial_tail_min,
+        "tail_min_sec": screen_sec if initial_tail_min is not None else None,
         "sub_ids": [],
         "sub_periods": {},
         # 回调计数与延迟统计
@@ -850,15 +911,18 @@ def _new_watch_instance(candidate):
         "max_tx_delay_ms": None,
         # l2quote 盘口关键时间点
         "quote_pre_3s": None,      # (event_sec, book) 最新 <= 09:24:57.000
-        "quote_first_in_3s": None, # (event_sec, book) 若缺少 09:24:57 前盘口，用 3s 内最早盘口兜底
+        "quote_first_in_3s": None, # (event_sec, book) 若缺 09:24:57 前盘口，取 3s 内最早
+        "quote_pre_1s": None,      # (event_sec, book) 最新 <= 09:24:59.000
         "quote_end_3s": None,      # (event_sec, book) 最新同价盘口 <= 09:25:00.000
         "quote_final": None,       # (event_sec, book) 09:25:00 ~ 09:26:00 最终撮合盘口
-        # 最后 3 秒买方委托（09:24:57.000 ~ 09:25:00.000）
+        # 最后 3 秒买方与卖方委托（09:24:57.000 ~ 09:25:00.000）
         "last3s_buy_orders": [],
         "last3s_buy_by_no": {},
+        "last3s_sell_orders": [],
         "seen_order_keys": set(),
         # 09:25 集合竞价逐笔成交（09:25:00.000 ~ 09:26:00.000）
         "auction_tx_by_buy_no": {},   # buy_no -> {"volume": float, "amount": float, "count": int}
+        "auction_tx_by_sell_no": {},  # sell_no -> {"volume": float, "amount": float, "count": int}
         "seen_tx_keys": set(),
         "auction_tx_total_volume": 0.0,
         "auction_tx_total_amount": 0.0,
@@ -905,16 +969,19 @@ def _run_prewarm_scan(C):
     if _PREWARM_DONE or _SCREEN_DONE:
         return
     _PREWARM_DONE = True
-    _scan_static_universe(C, tag="prewarm")
+    _scan_codes_bucketed(C, sorted(_STATIC_UNIVERSE.keys()), tag="prewarm")
 
 
 def _run_final_screen_and_subscribe(C):
+    """第一阶段定池（09:24:35）：保送 > +5% 且非封死一字标的并订阅 L2。"""
     global _SCREEN_DONE
     if _SCREEN_DONE:
         return
     _SCREEN_DONE = True
-    matched, reasons, scan_ms = _scan_static_universe(C, tag="final")
-
+    buckets, counts, scan_ms = _scan_codes_bucketed(
+        C, sorted(_STATIC_UNIVERSE.keys()), tag="stage1"
+    )
+    matched = buckets["tier1"]
     truncated_count = max(0, len(matched) - MAX_WATCH_STOCKS)
     cutoff_amount = 0.0
     selected = matched[:MAX_WATCH_STOCKS]
@@ -922,32 +989,28 @@ def _run_final_screen_and_subscribe(C):
         cutoff_amount = float(selected[-1]["book"].get("matched_amount") or 0.0)
 
     _WATCH_INSTANCES.clear()
+    now_dt = _now_dt()
+    now_sec = _dt_to_seconds(now_dt)
     sub_started = time.monotonic()
     for item in selected:
-        inst = _new_watch_instance(item)
+        inst = _new_watch_instance(item, pool_tier="T1_092435", screen_sec=now_sec)
         _WATCH_INSTANCES[inst["code"]] = inst
         for period in L2_SUBSCRIBE_PERIODS:
             _subscribe_period(C, inst, period)
     sub_ms = (time.monotonic() - sub_started) * 1000.0
 
     _SCREEN_STATS["final_matched_count"] = len(matched)
+    _SCREEN_STATS["stage1_selected_count"] = len(selected)
     _SCREEN_STATS["final_selected_count"] = len(selected)
     _SCREEN_STATS["final_truncated_count"] = truncated_count
     _SCREEN_STATS["final_cutoff_amount"] = cutoff_amount
-    _SCREEN_STATS["final_reasons"] = dict(reasons)
+    _SCREEN_STATS["stage1_counts"] = dict(counts)
     _SCREEN_STATS["final_scan_ms"] = scan_ms
     _SCREEN_STATS["final_sub_ms"] = sub_ms
 
-    now_dt = _now_dt()
-    now_sec = (
-        now_dt.hour * 3600.0
-        + now_dt.minute * 60.0
-        + now_dt.second
-        + now_dt.microsecond / 1_000_000.0
-    )
-    deadline_ok = now_sec <= _hms_to_seconds(SCREEN_DEADLINE_HMS)
+    deadline_ok = now_sec <= _hms_to_seconds(STAGE1_DEADLINE_HMS)
     _log(
-        "[AUCTION_WATCH_POOL_LOCKED] matched=%d selected=%d cap=%d truncated=%d "
+        "[AUCTION_WATCH_POOL_LOCKED] stage=1 matched=%d selected=%d cap=%d truncated=%d "
         "cutoff_amt=%s sub_ok=%d sub_fail=%d sub_ms=%.1f before_092440=%s"
         % (
             len(matched),
@@ -963,7 +1026,7 @@ def _run_final_screen_and_subscribe(C):
     )
     if selected:
         preview = " | ".join(
-            "%s [gain=%.2f%%,match=%s%s]"
+            "%s [tier=T1,gain=%.2f%%,match=%s%s]"
             % (
                 _stock_label(item["code"], item["static"]),
                 float(item["book"]["gain"] or 0.0) * 100.0,
@@ -975,18 +1038,113 @@ def _run_final_screen_and_subscribe(C):
         _log("[AUCTION_WATCH_POOL_LIST] %s" % preview)
 
 
+def _run_stage2_topup_and_subscribe(C):
+    """第二阶段延迟补池（09:24:53）：按 T1B > 封死一字配额 > T2(+2%~+5%) 补满至 30 只。"""
+    global _STAGE2_DONE
+    if _STAGE2_DONE or _SUMMARY_DONE or _CLEANUP_DONE:
+        return
+    _STAGE2_DONE = True
+
+    remaining_slots = max(0, MAX_WATCH_STOCKS - len(_WATCH_INSTANCES))
+    if remaining_slots <= 0:
+        _SCREEN_STATS["stage2_added_count"] = 0
+        _log(
+            "[AUCTION_WATCH_STAGE2_SKIP] reason=pool_full watched=%d cap=%d"
+            % (len(_WATCH_INSTANCES), MAX_WATCH_STOCKS)
+        )
+        return
+
+    unwatched_codes = sorted(
+        code for code in _STATIC_UNIVERSE.keys() if code not in _WATCH_INSTANCES
+    )
+    if not unwatched_codes:
+        _SCREEN_STATS["stage2_added_count"] = 0
+        _log("[AUCTION_WATCH_STAGE2_SKIP] reason=no_unwatched_codes")
+        return
+
+    buckets, counts, scan_ms = _scan_codes_bucketed(C, unwatched_codes, tag="stage2")
+
+    picked = []
+    # 优先级 1：09:24:35 ~ 09:24:53 新晋 >+5% 或刚漏卖单开板的涨停股
+    t1b_picks = buckets["tier1"][:remaining_slots]
+    for item in t1b_picks:
+        picked.append(("T1B_092453", item))
+    remaining_slots -= len(t1b_picks)
+
+    # 优先级 2：封死一字板小配额（最多 6 只），专抓“一直在涨停板、最后 1 秒下来又拐头”
+    lu_cap = min(remaining_slots, MAX_LOCKED_LIMIT_UP_WATCH)
+    lu_picks = buckets["locked_limit_up"][:lu_cap] if lu_cap > 0 else []
+    for item in lu_picks:
+        picked.append(("LU_WATCH_092453", item))
+    remaining_slots -= len(lu_picks)
+
+    # 优先级 3：+2% < 涨幅 <= +5% 按 09:24:53 虚拟匹配额降序补满至 30 只
+    t2_picks = buckets["tier2"][:remaining_slots] if remaining_slots > 0 else []
+    for item in t2_picks:
+        picked.append(("T2_092453", item))
+    remaining_slots -= len(t2_picks)
+
+    now_sec = _dt_to_seconds(_now_dt())
+    sub_started = time.monotonic()
+    for tier_name, item in picked:
+        inst = _new_watch_instance(item, pool_tier=tier_name, screen_sec=now_sec)
+        _WATCH_INSTANCES[inst["code"]] = inst
+        for period in L2_SUBSCRIBE_PERIODS:
+            _subscribe_period(C, inst, period)
+    sub_ms = (time.monotonic() - sub_started) * 1000.0
+
+    stage2_truncated = (
+        max(0, len(buckets["tier1"]) - len(t1b_picks))
+        + max(0, len(buckets["locked_limit_up"]) - len(lu_picks))
+        + max(0, len(buckets["tier2"]) - len(t2_picks))
+    )
+    _SCREEN_STATS["stage2_added_count"] = len(picked)
+    _SCREEN_STATS["stage2_t1b_count"] = len(t1b_picks)
+    _SCREEN_STATS["stage2_lu_watch_count"] = len(lu_picks)
+    _SCREEN_STATS["stage2_t2_count"] = len(t2_picks)
+    _SCREEN_STATS["stage2_truncated_count"] = stage2_truncated
+    _SCREEN_STATS["stage2_scan_ms"] = scan_ms
+    _SCREEN_STATS["stage2_sub_ms"] = sub_ms
+    _SCREEN_STATS["final_selected_count"] = len(_WATCH_INSTANCES)
+
+    _log(
+        "[AUCTION_WATCH_STAGE2_TOPUP] added=%d(t1b=%d,lu_watch=%d,t2=%d) "
+        "total_watched=%d/%d truncated=%d sub_ok=%d sub_fail=%d sub_ms=%.1f"
+        % (
+            len(picked),
+            len(t1b_picks),
+            len(lu_picks),
+            len(t2_picks),
+            len(_WATCH_INSTANCES),
+            MAX_WATCH_STOCKS,
+            stage2_truncated,
+            _SUB_SUCCESS,
+            _SUB_FAILED,
+            sub_ms,
+        )
+    )
+    if picked:
+        preview = " | ".join(
+            "%s [tier=%s,gain=%.2f%%,match=%s%s]"
+            % (
+                _stock_label(item["code"], item["static"]),
+                tier_name,
+                float(item["book"]["gain"] or 0.0) * 100.0,
+                _format_wan(item["book"]["matched_amount"]),
+                ",risk_lu=Y" if item["book"].get("limit_up_open_risk") else "",
+            )
+            for tier_name, item in picked[:20]
+        )
+        more_hint = " ...(+%d more)" % (len(picked) - 20) if len(picked) > 20 else ""
+        _log("[AUCTION_WATCH_STAGE2_LIST] %s%s" % (preview, more_hint))
+
+
 # ======================== L2 实时回调处理（轻量聚合） ========================
 
 def _compute_delay_ms(event_sec, received_epoch):
     if event_sec is None:
         return None
-    stamp = _dt.datetime.fromtimestamp(received_epoch)
-    local_sec = (
-        stamp.hour * 3600.0
-        + stamp.minute * 60.0
-        + stamp.second
-        + stamp.microsecond / 1_000_000.0
-    )
+    local_sec = _dt_to_seconds(_dt.datetime.fromtimestamp(received_epoch))
     return (local_sec - event_sec) * 1000.0
 
 
@@ -1000,6 +1158,7 @@ def _handle_l2quote(code, payload):
     if not records:
         return
 
+    limit_up = inst["limit_up"]
     for source in records:
         _CALLBACK_COUNTS["l2quote"] += 1
         inst["quote_callbacks"] += 1
@@ -1014,6 +1173,17 @@ def _handle_l2quote(code, payload):
             continue
 
         book = _parse_auction_book(source, pre_close=inst["pre_close"])
+        v_price = book["virtual_price"]
+
+        # 跟踪尾盘涨停历史与最低虚拟价（捕捉涨停回落后拐头）
+        if event_sec <= FINAL_WINDOW_END_SECONDS + PRICE_EPSILON and v_price:
+            if limit_up and v_price >= limit_up - PRICE_EPSILON:
+                inst["ever_at_limit_up"] = True
+            if event_sec >= TAIL_TRACK_START_SECONDS - PRICE_EPSILON:
+                if inst["tail_min_price"] is None or v_price < inst["tail_min_price"]:
+                    inst["tail_min_price"] = v_price
+                    inst["tail_min_sec"] = event_sec
+
         if event_sec <= FINAL_WINDOW_START_SECONDS + PRICE_EPSILON:
             prev = inst["quote_pre_3s"]
             if prev is None or event_sec >= prev[0]:
@@ -1021,6 +1191,11 @@ def _handle_l2quote(code, payload):
         elif event_sec <= FINAL_WINDOW_END_SECONDS + PRICE_EPSILON:
             if inst["quote_first_in_3s"] is None or event_sec < inst["quote_first_in_3s"][0]:
                 inst["quote_first_in_3s"] = (event_sec, book)
+
+        if event_sec <= FINAL_1S_START_SECONDS + PRICE_EPSILON:
+            prev_1s = inst["quote_pre_1s"]
+            if prev_1s is None or event_sec >= prev_1s[0]:
+                inst["quote_pre_1s"] = (event_sec, book)
 
         if event_sec <= FINAL_WINDOW_END_SECONDS + PRICE_EPSILON and book["same_price_book"]:
             prev_end = inst["quote_end_3s"]
@@ -1098,7 +1273,9 @@ def _handle_l2order(code, payload):
             if prev_max is None or delay_ms > prev_max:
                 inst["max_order_delay_ms"] = delay_ms
 
-        if not _is_buy_order(source):
+        is_buy = _is_buy_order(source)
+        is_sell = False if is_buy else _is_sell_order(source)
+        if not is_buy and not is_sell:
             continue
 
         price = _safe_float(_field(source, "price"))
@@ -1109,8 +1286,11 @@ def _handle_l2order(code, payload):
         entrust_no = _normalize_order_id(
             _field(source, "entrustNo", "orderNo", "order_id", "entrust_no")
         )
-        dedup_key = entrust_no or (
-            "evt:%.3f:%.4f:%.1f" % (event_sec, price, volume)
+        side_prefix = "B" if is_buy else "S"
+        dedup_key = (
+            "%s:%s" % (side_prefix, entrust_no)
+            if entrust_no
+            else "%s:evt:%.3f:%.4f:%.1f" % (side_prefix, event_sec, price, volume)
         )
         seen_keys = inst["seen_order_keys"]
         if dedup_key in seen_keys:
@@ -1119,19 +1299,25 @@ def _handle_l2order(code, payload):
             seen_keys.add(dedup_key)
 
         amount = _order_amount(price, volume, _field(source, "amount"))
+        is_last1s = event_sec >= FINAL_1S_START_SECONDS - PRICE_EPSILON
         order_rec = {
             "entrust_no": entrust_no,
             "event_sec": event_sec,
             "price": price,
             "volume": volume,
             "amount": amount,
+            "is_last1s": is_last1s,
             "is_large": amount > LARGE_ORDER_MIN_AMOUNT + AMOUNT_EPSILON,
+            "is_mid_or_large": amount >= MID_ORDER_MIN_AMOUNT - AMOUNT_EPSILON,
         }
-        inst["last3s_buy_orders"].append(order_rec)
-        if entrust_no:
-            inst["last3s_buy_by_no"][entrust_no] = order_rec
-            if not inst["sample_entrust_no"]:
-                inst["sample_entrust_no"] = entrust_no
+        if is_buy:
+            inst["last3s_buy_orders"].append(order_rec)
+            if entrust_no:
+                inst["last3s_buy_by_no"][entrust_no] = order_rec
+                if not inst["sample_entrust_no"]:
+                    inst["sample_entrust_no"] = entrust_no
+        else:
+            inst["last3s_sell_orders"].append(order_rec)
 
 
 def _handle_l2transaction(code, payload):
@@ -1230,11 +1416,26 @@ def _handle_l2transaction(code, payload):
                 bucket["amount"] += amount
                 bucket["count"] += 1
 
+        if sell_no:
+            s_bucket = inst["auction_tx_by_sell_no"].get(sell_no)
+            if s_bucket is None:
+                inst["auction_tx_by_sell_no"][sell_no] = {
+                    "volume": volume,
+                    "amount": amount,
+                    "count": 1,
+                }
+            else:
+                s_bucket["volume"] += volume
+                s_bucket["amount"] += amount
+                s_bucket["count"] += 1
+
 
 # ======================== 09:26:00 统一结算与日志输出 ========================
 
 def _compute_stock_result(inst, fallback_tick=None):
     pre_close = inst["pre_close"]
+    limit_up = inst["limit_up"]
+    float_mv = inst["float_mv"]
     fallback_book = (
         _parse_auction_book(fallback_tick, pre_close=pre_close)
         if fallback_tick
@@ -1269,9 +1470,9 @@ def _compute_stock_result(inst, fallback_tick=None):
         final_price_source = "l2quote_end3s"
     else:
         final_price = inst["screen_price"]
-        final_price_source = "screen_092435"
+        final_price_source = "screen_fallback"
 
-    # 2. 确认开盘竞价总成交额
+    # 2. 确认开盘竞价总成交额与竞价换手率
     raw_quote_amt = float(quote_final.get("raw_amount") or 0.0) if quote_final else 0.0
     raw_tick_amt = float(fallback_book.get("raw_amount") or 0.0) if fallback_book else 0.0
     final_open_amount = max(raw_quote_amt, raw_tick_amt)
@@ -1285,8 +1486,22 @@ def _compute_stock_result(inst, fallback_tick=None):
         if (final_price and pre_close and pre_close > 0.0)
         else 0.0
     )
+    open_turnover = (final_open_amount / float_mv) if (float_mv and float_mv > 0.0) else 0.0
 
-    # 3. l2quote 最后 3 秒盘口增量（沪深通用）
+    # 判断 09:25 撮合后是否仍为无卖单的封死一字涨停
+    post_book = quote_final if (quote_final and not quote_final.get("same_price_book")) else fallback_book
+    final_at_limit_up = bool(limit_up and final_price and final_price >= limit_up - PRICE_EPSILON)
+    still_locked_lu = False
+    if final_at_limit_up:
+        if post_book is not None:
+            still_locked_lu = bool(
+                post_book.get("bid1", 0.0) >= limit_up - PRICE_EPSILON
+                and (post_book.get("ask1", 0.0) <= PRICE_EPSILON or post_book.get("ask_vol1", 0.0) <= 0.0)
+            )
+        elif inst["screen_was_locked_lu"] and not inst["screen_limit_up_open_risk"]:
+            still_locked_lu = True
+
+    # 3. l2quote 3 秒盘口增量与尾盘拐头幅度
     pre_3s_price = (
         quote_pre["virtual_price"]
         if (quote_pre and quote_pre.get("virtual_price"))
@@ -1309,7 +1524,19 @@ def _compute_stock_result(inst, fallback_tick=None):
         else 0.0
     )
 
-    # 4. 最后 3 秒买方委托与 09:25 集合竞价成交 buyNo 精准归因
+    tail_min_price = inst["tail_min_price"]
+    tail_min_gain_pct = (
+        ((tail_min_price / pre_close - 1.0) * 100.0)
+        if (tail_min_price and pre_close > 0.0)
+        else None
+    )
+    hook_pct = (
+        ((final_price - tail_min_price) / pre_close * 100.0)
+        if (tail_min_price and final_price and pre_close > 0.0)
+        else 0.0
+    )
+
+    # 4. 最后 1 秒 & 3 秒买方委托 buyNo 精准归因
     tx_by_buy_no = inst["auction_tx_by_buy_no"]
     last3s_orders = inst["last3s_buy_orders"]
 
@@ -1317,6 +1544,7 @@ def _compute_stock_result(inst, fallback_tick=None):
     all_last3s_buy_filled_amount = 0.0
     any_buy_no_matched = False
 
+    # 3s 大单口径
     strict_above_order_count = 0
     strict_above_order_amount = 0.0
     strict_above_filled_count = 0
@@ -1327,12 +1555,29 @@ def _compute_stock_result(inst, fallback_tick=None):
     ge_match_filled_count = 0
     ge_match_filled_amount = 0.0
 
+    # 1s 核心口径（单笔 >100w / 拆单 >=30w / 全部溢价 / 涨停价扫货 / 加权溢价率）
+    l1s_gt_order_count = 0
+    l1s_gt_order_amount = 0.0
+    l1s_gt_filled_count = 0
+    l1s_gt_filled_amount = 0.0
+
+    l1s_mid_gt_filled_count = 0
+    l1s_mid_gt_filled_amount = 0.0
+
+    l1s_all_gt_filled_count = 0
+    l1s_all_gt_filled_amount = 0.0
+    l1s_prem_weighted_sum = 0.0
+
+    l1s_lu_filled_count = 0
+    l1s_lu_filled_amount = 0.0
+
     matched_large_details = []
 
     for rec in last3s_orders:
         order_price = rec["price"]
         order_amt = rec["amount"]
         entrust_no = rec["entrust_no"]
+        is_last1s = bool(rec["is_last1s"])
         all_last3s_buy_order_amount += order_amt
 
         tx_hit = tx_by_buy_no.get(entrust_no) if entrust_no else None
@@ -1342,18 +1587,41 @@ def _compute_stock_result(inst, fallback_tick=None):
             any_buy_no_matched = True
             all_last3s_buy_filled_amount += filled_amt
 
-        if not rec["is_large"] or not final_price:
+        if not final_price:
             continue
 
         is_strict_above = order_price > final_price + PRICE_EPSILON
         is_ge_match = order_price >= final_price - PRICE_EPSILON
+        is_limit_up_bid = bool(limit_up and order_price >= limit_up - PRICE_EPSILON)
+
+        # 最后 1 秒全部溢价 / 拆单 / 涨停价扫货（不限于 100w 单笔）
+        if is_last1s and filled_amt > 0.0:
+            if is_limit_up_bid:
+                l1s_lu_filled_count += 1
+                l1s_lu_filled_amount += filled_amt
+            if is_strict_above:
+                l1s_all_gt_filled_count += 1
+                l1s_all_gt_filled_amount += filled_amt
+                l1s_prem_weighted_sum += filled_amt * (order_price / final_price - 1.0)
+                if rec["is_mid_or_large"]:
+                    l1s_mid_gt_filled_count += 1
+                    l1s_mid_gt_filled_amount += filled_amt
+
+        if not rec["is_large"]:
+            continue
 
         if is_strict_above:
             strict_above_order_count += 1
             strict_above_order_amount += order_amt
+            if is_last1s:
+                l1s_gt_order_count += 1
+                l1s_gt_order_amount += order_amt
             if filled_amt > 0.0:
                 strict_above_filled_count += 1
                 strict_above_filled_amount += filled_amt
+                if is_last1s:
+                    l1s_gt_filled_count += 1
+                    l1s_gt_filled_amount += filled_amt
 
         if is_ge_match:
             ge_match_order_count += 1
@@ -1370,12 +1638,35 @@ def _compute_stock_result(inst, fallback_tick=None):
                     "filled_amount": filled_amt,
                     "fill_ratio": fill_ratio,
                     "strict_above": is_strict_above,
+                    "is_last1s": is_last1s,
+                    "is_limit_up_bid": is_limit_up_bid,
                 })
 
     matched_large_details.sort(
-        key=lambda item: (-item["strict_above"], -item["filled_amount"], item["event_sec"])
+        key=lambda item: (
+            -item["is_last1s"],
+            -item["strict_above"],
+            -item["filled_amount"],
+            item["event_sec"],
+        )
     )
 
+    # 5. 纯观测：最后 1 秒主动压价卖单实成额（sellNo 匹配，不参与筛选/排序）
+    tx_by_sell_no = inst["auction_tx_by_sell_no"]
+    l1s_sell_filled_amount = 0.0
+    l1s_sell_filled_count = 0
+    if final_price:
+        for s_rec in inst["last3s_sell_orders"]:
+            if not s_rec["is_last1s"]:
+                continue
+            if s_rec["price"] > final_price + PRICE_EPSILON:
+                continue
+            s_hit = tx_by_sell_no.get(s_rec["entrust_no"]) if s_rec["entrust_no"] else None
+            if s_hit and s_hit["amount"] > 0.0:
+                l1s_sell_filled_count += 1
+                l1s_sell_filled_amount += s_hit["amount"]
+
+    # 6. L2 完整度与关键比例
     has_last3s_order = len(last3s_orders) > 0
     has_tx = inst["auction_tx_count"] > 0
     if has_last3s_order and has_tx:
@@ -1395,38 +1686,115 @@ def _compute_stock_result(inst, fallback_tick=None):
     ge_match_filled_ratio = (
         ge_match_filled_amount / final_open_amount if final_open_amount > 0.0 else 0.0
     )
+    l1s_all_gt_filled_ratio = (
+        l1s_all_gt_filled_amount / final_open_amount if final_open_amount > 0.0 else 0.0
+    )
+    l1s_avg_prem_pct = (
+        (l1s_prem_weighted_sum / l1s_all_gt_filled_amount * 100.0)
+        if l1s_all_gt_filled_amount > 0.0
+        else 0.0
+    )
 
-    # 精选候选标记：区分“确认溢价大单成交 / 平价大单成交 / 缺委托时的盘口强增量提示”
+    # 7. “涨停开板尾盘拐头”形态与 A/B 精选分级
+    lu_broke_open = bool(
+        inst["ever_at_limit_up"]
+        and not still_locked_lu
+        and limit_up
+        and final_price
+        and final_price < limit_up - PRICE_EPSILON
+    )
+    has_l1s_strong_buy = (
+        l1s_gt_filled_amount > 0.0
+        or l1s_mid_gt_filled_amount >= SPLIT_ORDER_TOTAL_MIN_AMOUNT - AMOUNT_EPSILON
+        or l1s_lu_filled_amount >= SPLIT_ORDER_TOTAL_MIN_AMOUNT - AMOUNT_EPSILON
+    )
+    lu_break_hook = bool(lu_broke_open and (hook_pct > 1e-6 or has_l1s_strong_buy))
+
+    liq_ok = (
+        final_open_amount >= GRADE_A_MIN_OPEN_AMOUNT - AMOUNT_EPSILON
+        or open_turnover >= GRADE_A_MIN_TURNOVER - GAIN_EPSILON
+    )
+    final_gain_strong = final_gain >= GRADE_A_MIN_FINAL_GAIN - GAIN_EPSILON
+
     candidate_tag = ""
-    if strict_above_filled_amount > 0.0:
-        candidate_tag = "STRICT_ABOVE_FILLED"
-    elif ge_match_filled_amount > 0.0:
-        candidate_tag = "AT_MATCH_FILLED"
-    elif (
-        l2_detail_status in ("TX_ONLY_NO_ORDER", "QUOTE_ONLY")
-        and amount_delta_3s > LARGE_ORDER_MIN_AMOUNT + AMOUNT_EPSILON
-        and price_lift_3s_pct >= -1e-6
-    ):
-        candidate_tag = "BOOK_3S_SURGE_NO_ORDER"
+    candidate_grade = ""
+    if still_locked_lu:
+        candidate_tag = "STILL_LOCKED_LU"
+    else:
+        if l1s_gt_filled_amount > 0.0:
+            candidate_tag = "L1S_BIG_GT"
+        elif l1s_mid_gt_filled_amount >= SPLIT_ORDER_TOTAL_MIN_AMOUNT - AMOUNT_EPSILON:
+            candidate_tag = "L1S_SPLIT_GT"
+        elif l1s_lu_filled_amount >= SPLIT_ORDER_TOTAL_MIN_AMOUNT - AMOUNT_EPSILON:
+            candidate_tag = "L1S_LU_SWEEP"
+        elif strict_above_filled_amount > 0.0:
+            candidate_tag = "L3S_BIG_GT"
+        elif ge_match_filled_amount > 0.0:
+            candidate_tag = "AT_MATCH_FILLED"
+        elif lu_break_hook and hook_pct > 1e-6:
+            candidate_tag = "LU_BREAK_HOOK"
+        elif (
+            l2_detail_status in ("TX_ONLY_NO_ORDER", "QUOTE_ONLY")
+            and amount_delta_3s > LARGE_ORDER_MIN_AMOUNT + AMOUNT_EPSILON
+            and price_lift_3s_pct >= -1e-6
+        ):
+            candidate_tag = "BOOK_3S_SURGE_NO_ORDER"
+
+        if candidate_tag:
+            grade_a_eligible_tag = candidate_tag in (
+                "L1S_BIG_GT",
+                "L1S_SPLIT_GT",
+                "L1S_LU_SWEEP",
+                "L3S_BIG_GT",
+                "LU_BREAK_HOOK",
+            )
+            if grade_a_eligible_tag and liq_ok and final_gain_strong:
+                candidate_grade = "A"
+            else:
+                candidate_grade = "B"
 
     return {
         "code": inst["code"],
         "name": inst["name"],
-        "float_mv": inst["float_mv"],
+        "pool_tier": inst["pool_tier"],
+        "float_mv": float_mv,
         "pre_close": pre_close,
-        "limit_up": inst["limit_up"],
+        "limit_up": limit_up,
         "screen_gain_pct": float(inst["screen_gain"] or 0.0) * 100.0,
         "screen_limit_up_open_risk": inst["screen_limit_up_open_risk"],
+        "screen_was_locked_lu": inst["screen_was_locked_lu"],
+        "still_locked_lu": still_locked_lu,
         "final_price": final_price or 0.0,
         "final_price_source": final_price_source,
         "final_gain_pct": final_gain * 100.0,
         "final_open_amount": final_open_amount,
+        "open_turnover_pct": open_turnover * 100.0,
         "price_lift_3s_pct": price_lift_3s_pct,
         "amount_delta_3s": amount_delta_3s,
         "amount_delta_3s_ratio": amount_delta_3s_ratio,
+        "tail_min_gain_pct": tail_min_gain_pct,
+        "hook_pct": hook_pct,
+        "lu_break_hook": lu_break_hook,
         "last3s_buy_order_count": len(last3s_orders),
         "all_last3s_buy_order_amount": all_last3s_buy_order_amount,
         "all_last3s_buy_filled_amount": all_last3s_buy_filled_amount,
+        # 1s 核心指标
+        "l1s_gt_order_count": l1s_gt_order_count,
+        "l1s_gt_order_amount": l1s_gt_order_amount,
+        "l1s_gt_filled_count": l1s_gt_filled_count,
+        "l1s_gt_filled_amount": l1s_gt_filled_amount,
+        "l1s_mid_gt_filled_count": l1s_mid_gt_filled_count,
+        "l1s_mid_gt_filled_amount": l1s_mid_gt_filled_amount,
+        "l1s_all_gt_filled_count": l1s_all_gt_filled_count,
+        "l1s_all_gt_filled_amount": l1s_all_gt_filled_amount,
+        "l1s_all_gt_filled_ratio": l1s_all_gt_filled_ratio,
+        "l1s_lu_filled_count": l1s_lu_filled_count,
+        "l1s_lu_filled_amount": l1s_lu_filled_amount,
+        "l1s_avg_prem_pct": l1s_avg_prem_pct,
+        # 纯观测卖方指标（不参与筛选与排序）
+        "l1s_sell_filled_count": l1s_sell_filled_count,
+        "l1s_sell_filled_amount": l1s_sell_filled_amount,
+        # 3s 兼容指标
         "strict_above_order_count": strict_above_order_count,
         "strict_above_order_amount": strict_above_order_amount,
         "strict_above_filled_count": strict_above_filled_count,
@@ -1439,6 +1807,7 @@ def _compute_stock_result(inst, fallback_tick=None):
         "ge_match_filled_ratio": ge_match_filled_ratio,
         "matched_large_details": matched_large_details[:TOP_MATCHED_ORDERS_PER_STOCK],
         "l2_detail_status": l2_detail_status,
+        "candidate_grade": candidate_grade,
         "candidate_tag": candidate_tag,
         "quote_callbacks": inst["quote_callbacks"],
         "order_callbacks": inst["order_callbacks"],
@@ -1452,6 +1821,28 @@ def _compute_stock_result(inst, fallback_tick=None):
     }
 
 
+def _rank_sort_key(row):
+    if row["candidate_grade"] == "A":
+        grade_score = 2
+    elif row["candidate_grade"] == "B":
+        grade_score = 1
+    elif row["still_locked_lu"]:
+        grade_score = -1
+    else:
+        grade_score = 0
+    return (
+        -grade_score,
+        -row["l1s_gt_filled_amount"],
+        -row["l1s_mid_gt_filled_amount"],
+        -row["strict_above_filled_amount"],
+        -row["l1s_lu_filled_amount"],
+        -row["ge_match_filled_amount"],
+        -row["amount_delta_3s"],
+        -row["final_open_amount"],
+        row["code"],
+    )
+
+
 def _finalize_and_report(C):
     global _SUMMARY_DONE
     if _SUMMARY_DONE:
@@ -1461,31 +1852,21 @@ def _finalize_and_report(C):
     watch_codes = sorted(_WATCH_INSTANCES.keys())
     if not watch_codes:
         _log(
-            "[AUCTION_WATCH_SUMMARY] watch=0 static=%d matched=%d reason=empty_pool"
+            "[AUCTION_WATCH_SUMMARY] watch=0 static=%d stage1=%d stage2=%d reason=empty_pool"
             % (
                 _SCREEN_STATS.get("static_universe_count", 0),
-                _SCREEN_STATS.get("final_matched_count", 0),
+                _SCREEN_STATS.get("stage1_selected_count", 0),
+                _SCREEN_STATS.get("stage2_added_count", 0),
             )
         )
         return []
 
-    # 09:26:00 做一次小池 full_tick 兜底，确保每只股票都能拿到权威开盘价与开盘成交额
     fallback_ticks = _fetch_full_ticks_batched(C, watch_codes)
     results = [
         _compute_stock_result(_WATCH_INSTANCES[code], fallback_ticks.get(code))
         for code in watch_codes
     ]
-
-    results.sort(
-        key=lambda r: (
-            -r["strict_above_filled_amount"],
-            -r["ge_match_filled_amount"],
-            -r["strict_above_order_amount"],
-            -r["amount_delta_3s"],
-            -r["final_open_amount"],
-            r["code"],
-        )
-    )
+    results.sort(key=_rank_sort_key)
 
     status_dist = {}
     no_match_samples = []
@@ -1502,20 +1883,24 @@ def _finalize_and_report(C):
                 )
             )
 
-    candidates = [row for row in results if row["candidate_tag"]]
+    grade_a = [row for row in results if row["candidate_grade"] == "A"]
+    grade_b = [row for row in results if row["candidate_grade"] == "B"]
+    still_locked = [row for row in results if row["still_locked_lu"]]
 
     _log(
         "[AUCTION_WATCH_SUMMARY] raw=%d main_board=%d static_le_100yi=%d "
-        "screen_matched=%d watched=%d truncated=%d candidates=%d "
+        "stage1=%d stage2=%d watched=%d grade_a=%d grade_b=%d still_locked_lu=%d "
         "callbacks=quote:%d,order:%d,tx:%d l2_status=%s"
         % (
             _SCREEN_STATS.get("raw_sector_count", 0),
             _SCREEN_STATS.get("main_board_count", 0),
             _SCREEN_STATS.get("static_universe_count", 0),
-            _SCREEN_STATS.get("final_matched_count", 0),
+            _SCREEN_STATS.get("stage1_selected_count", 0),
+            _SCREEN_STATS.get("stage2_added_count", 0),
             len(results),
-            _SCREEN_STATS.get("final_truncated_count", 0),
-            len(candidates),
+            len(grade_a),
+            len(grade_b),
+            len(still_locked),
             _CALLBACK_COUNTS["l2quote"],
             _CALLBACK_COUNTS["l2order"],
             _CALLBACK_COUNTS["l2transaction"],
@@ -1523,16 +1908,13 @@ def _finalize_and_report(C):
         )
     )
     if no_match_samples:
-        _log(
-            "[AUCTION_WATCH_BUYNO_DIAG] no_match_samples=%s"
-            % " | ".join(no_match_samples)
-        )
+        _log("[AUCTION_WATCH_BUYNO_DIAG] no_match_samples=%s" % " | ".join(no_match_samples))
 
     for rank, row in enumerate(results, 1):
         top_orders_text = "none"
         if row["matched_large_details"]:
             top_orders_text = ";".join(
-                "%s@%s(px=%.2f%s,ord=%s,fill=%s,r=%.0f%%)"
+                "%s@%s(px=%.2f%s,ord=%s,fill=%s,r=%.0f%%%s)"
                 % (
                     item["entrust_no"] or "no_id",
                     _format_hms_ms(item["event_sec"]),
@@ -1541,22 +1923,37 @@ def _finalize_and_report(C):
                     _format_wan(item["order_amount"]),
                     _format_wan(item["filled_amount"]),
                     item["fill_ratio"] * 100.0,
+                    ",LU" if item["is_limit_up_bid"] else "",
                 )
                 for item in row["matched_large_details"]
             )
         _log(
-            "[AUCTION_WATCH_RANK] #%02d %s mv=%s gain=%.2f%%->%.2f%% px=%.2f "
-            "open_amt=%s strict_gt_fill=%s(cnt=%d,pct=%.1f%%,ord=%s/%d) "
-            "ge_fill=%s(cnt=%d,pct=%.1f%%) delta3s=%s(pct=%.1f%%,lift=%+.2f%%) "
-            "status=%s tag=%s risk_lu=%s max_delay_ms=%s/%s top_orders=[%s]"
+            "[AUCTION_WATCH_RANK] #%02d [%s] %s tier=%s mv=%s gain=%.2f%%->%.2f%% px=%.2f "
+            "open_amt=%s to=%.2f%% l1s_big=%s(cnt=%d) l1s_mid=%s(cnt=%d) "
+            "l1s_all=%s(pct=%.1f%%,prem=+%.2f%%) l1s_lu=%s(cnt=%d) "
+            "strict_gt_fill=%s(cnt=%d,pct=%.1f%%,ord=%s/%d) ge_fill=%s(cnt=%d) "
+            "l1s_sell=%s d3s=%s(pct=%.1f%%,lift=%+.2f%%) hook=%+.2f%% lu_hook=%s "
+            "status=%s tag=%s max_delay_ms=%s/%s top_orders=[%s]"
             % (
                 rank,
+                row["candidate_grade"] or "-",
                 _stock_label(row["code"], row),
+                row["pool_tier"],
                 _format_yi(row["float_mv"]),
                 row["screen_gain_pct"],
                 row["final_gain_pct"],
                 row["final_price"],
                 _format_wan(row["final_open_amount"]),
+                row["open_turnover_pct"],
+                _format_wan(row["l1s_gt_filled_amount"]),
+                row["l1s_gt_filled_count"],
+                _format_wan(row["l1s_mid_gt_filled_amount"]),
+                row["l1s_mid_gt_filled_count"],
+                _format_wan(row["l1s_all_gt_filled_amount"]),
+                row["l1s_all_gt_filled_ratio"] * 100.0,
+                row["l1s_avg_prem_pct"],
+                _format_wan(row["l1s_lu_filled_amount"]),
+                row["l1s_lu_filled_count"],
                 _format_wan(row["strict_above_filled_amount"]),
                 row["strict_above_filled_count"],
                 row["strict_above_filled_ratio"] * 100.0,
@@ -1564,13 +1961,14 @@ def _finalize_and_report(C):
                 row["strict_above_order_count"],
                 _format_wan(row["ge_match_filled_amount"]),
                 row["ge_match_filled_count"],
-                row["ge_match_filled_ratio"] * 100.0,
+                _format_wan(row["l1s_sell_filled_amount"]),
                 _format_wan(row["amount_delta_3s"]),
                 row["amount_delta_3s_ratio"] * 100.0,
                 row["price_lift_3s_pct"],
+                row["hook_pct"],
+                "Y" if row["lu_break_hook"] else "N",
                 row["l2_detail_status"],
                 row["candidate_tag"] or "NONE",
-                "Y" if row["screen_limit_up_open_risk"] else "N",
                 "%.0f" % row["max_order_delay_ms"]
                 if row["max_order_delay_ms"] is not None
                 else "n/a",
@@ -1581,26 +1979,39 @@ def _finalize_and_report(C):
             )
         )
 
-    if candidates:
-        summary_items = [
-            "%s [%s,open=%.2f%%,lift=%+.2f%%,gt_fill=%s,ge_fill=%s,d3s=%s]"
+    def _format_candidate_list(items):
+        if not items:
+            return "none"
+        return " | ".join(
+            "%s [%s,tier=%s,open=%.2f%%,amt=%s,to=%.2f%%,l1s_big=%s,l1s_mid=%s,l1s_lu=%s,hook=%+.2f%%,lu_hook=%s]"
             % (
                 _stock_label(row["code"], row),
                 row["candidate_tag"],
+                row["pool_tier"],
                 row["final_gain_pct"],
-                row["price_lift_3s_pct"],
-                _format_wan(row["strict_above_filled_amount"]),
-                _format_wan(row["ge_match_filled_amount"]),
-                _format_wan(row["amount_delta_3s"]),
+                _format_wan(row["final_open_amount"]),
+                row["open_turnover_pct"],
+                _format_wan(row["l1s_gt_filled_amount"]),
+                _format_wan(row["l1s_mid_gt_filled_amount"]),
+                _format_wan(row["l1s_lu_filled_amount"]),
+                row["hook_pct"],
+                "Y" if row["lu_break_hook"] else "N",
             )
-            for row in candidates
-        ]
-        _log(
-            "[AUCTION_WATCH_CANDIDATES] count=%d list=%s"
-            % (len(candidates), " | ".join(summary_items))
+            for row in items
         )
-    else:
-        _log("[AUCTION_WATCH_CANDIDATES] count=0 list=none")
+
+    _log(
+        "[AUCTION_WATCH_CANDIDATES_A] count=%d list=%s"
+        % (len(grade_a), _format_candidate_list(grade_a))
+    )
+    _log(
+        "[AUCTION_WATCH_CANDIDATES_B] count=%d list=%s"
+        % (len(grade_b), _format_candidate_list(grade_b))
+    )
+    _log(
+        "[AUCTION_WATCH_CANDIDATES] total=%d grade_a=%d grade_b=%d"
+        % (len(grade_a) + len(grade_b), len(grade_a), len(grade_b))
+    )
 
     return results
 
@@ -1672,7 +2083,7 @@ def _cleanup_subscriptions(C, reason="scheduled_cleanup"):
 
 def init(C):
     global _C, _DAY, _SUB_SUCCESS, _SUB_FAILED
-    global _PREWARM_DONE, _SCREEN_DONE, _SUMMARY_DONE, _CLEANUP_DONE
+    global _PREWARM_DONE, _SCREEN_DONE, _STAGE2_DONE, _SUMMARY_DONE, _CLEANUP_DONE
 
     _C = C
     now = _now_dt()
@@ -1686,6 +2097,7 @@ def init(C):
     _SCREEN_STATS.clear()
     _PREWARM_DONE = False
     _SCREEN_DONE = False
+    _STAGE2_DONE = False
     _SUMMARY_DONE = False
     _CLEANUP_DONE = False
     _FIELD_SAMPLES_LOGGED["l2order"] = False
@@ -1693,17 +2105,27 @@ def init(C):
     _CALLBACK_COUNTS.update({"l2quote": 0, "l2order": 0, "l2transaction": 0})
 
     _log(
-        "[AUCTION_WATCH_INIT] day=%s observe_only=%s max_mv=%s min_gain=>%.1f%% "
-        "keep_lu_unmatched_sell=%s cap=%d large_order=>%s summary=%02d:%02d:%02d "
+        "[AUCTION_WATCH_INIT] day=%s observe_only=%s max_mv=%s t1_gain=>%.1f%% "
+        "t2_gain=>%.1f%% lu_watch_cap=%d cap=%d big=>%s mid=>=%s split=>=%s "
+        "stage1=%02d:%02d:%02d stage2=%02d:%02d:%02d summary=%02d:%02d:%02d "
         "cleanup=%02d:%02d:%02d log_only=True"
         % (
             _DAY,
             OBSERVE_ONLY,
             _format_yi(MAX_FLOAT_MARKET_CAP),
-            MIN_OPEN_GAIN * 100.0,
-            KEEP_LIMIT_UP_WITH_UNMATCHED_SELL,
+            TIER1_MIN_OPEN_GAIN * 100.0,
+            TIER2_MIN_OPEN_GAIN * 100.0,
+            MAX_LOCKED_LIMIT_UP_WATCH,
             MAX_WATCH_STOCKS,
             _format_wan(LARGE_ORDER_MIN_AMOUNT),
+            _format_wan(MID_ORDER_MIN_AMOUNT),
+            _format_wan(SPLIT_ORDER_TOTAL_MIN_AMOUNT),
+            STAGE1_SCREEN_HMS[0],
+            STAGE1_SCREEN_HMS[1],
+            STAGE1_SCREEN_HMS[2],
+            STAGE2_TOPUP_HMS[0],
+            STAGE2_TOPUP_HMS[1],
+            STAGE2_TOPUP_HMS[2],
             SUMMARY_HMS[0],
             SUMMARY_HMS[1],
             SUMMARY_HMS[2],
@@ -1716,15 +2138,15 @@ def init(C):
     _build_static_universe(C)
 
     prewarm_dt = _today_target_dt(PREWARM_SCAN_HMS, now)
-    screen_dt = _today_target_dt(FINAL_SCREEN_HMS, now)
-    deadline_dt = _today_target_dt(SCREEN_DEADLINE_HMS, now)
+    stage1_dt = _today_target_dt(STAGE1_SCREEN_HMS, now)
+    stage2_dt = _today_target_dt(STAGE2_TOPUP_HMS, now)
+    stage2_deadline_dt = _today_target_dt(STAGE2_DEADLINE_HMS, now)
     summary_dt = _today_target_dt(SUMMARY_HMS, now)
     cleanup_dt = _today_target_dt(CLEANUP_HMS, now)
 
-    if now > deadline_dt:
+    if now > stage2_deadline_dt:
         _log(
-            "[AUCTION_WATCH_LATE_START] now=%s 已晚于 09:24:40 定池截止时间，"
-            "本次仅完成盘前静态底池自检，不订阅盘中 L2 行情"
+            "[AUCTION_WATCH_LATE_START] now=%s after=09:24:57 skip_l2_subscribe=True"
             % now.strftime("%H:%M:%S")
         )
         return
@@ -1732,13 +2154,19 @@ def init(C):
     if now < prewarm_dt:
         _schedule_once(C, "auction_watch_prewarm", prewarm_dt, _run_prewarm_scan)
 
-    if now < screen_dt:
+    if now < stage1_dt:
         _schedule_once(
-            C, "auction_watch_screen", screen_dt, _run_final_screen_and_subscribe
+            C, "auction_watch_screen", stage1_dt, _run_final_screen_and_subscribe
         )
     else:
-        # 09:24:35 ~ 09:24:40 之间启动：立即执行定池并订阅
         _run_final_screen_and_subscribe(C)
+
+    if now < stage2_dt:
+        _schedule_once(
+            C, "auction_watch_stage2", stage2_dt, _run_stage2_topup_and_subscribe
+        )
+    else:
+        _run_stage2_topup_and_subscribe(C)
 
     if now < summary_dt:
         _schedule_once(C, "auction_watch_summary", summary_dt, _finalize_and_report)
@@ -1765,7 +2193,7 @@ def handlebar(C):
 
 
 def stop(C):
-    if _SCREEN_DONE and not _SUMMARY_DONE:
+    if (_SCREEN_DONE or _STAGE2_DONE) and not _SUMMARY_DONE:
         try:
             _finalize_and_report(C)
         except Exception as exc:
