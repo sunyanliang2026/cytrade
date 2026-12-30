@@ -203,7 +203,7 @@ class OpeningAuctionWatchTests(unittest.TestCase):
         # 2 只股票 * 3 个周期 = 6 个订阅
         self.assertEqual(len(ctx.subscriptions), 6)
 
-    def test_cap_to_30_by_virtual_matched_amount(self):
+    def test_cap_to_35_by_virtual_matched_amount(self):
         details = {}
         ticks = {}
         codes = []
@@ -228,13 +228,13 @@ class OpeningAuctionWatchTests(unittest.TestCase):
         with mock.patch.object(QMT, "_now_dt", return_value=dt.datetime(2026, 12, 28, 9, 24, 36)):
             QMT.init(ctx)
 
-        self.assertEqual(len(QMT._WATCH_INSTANCES), 30)
-        # 应保留 000011.SZ ~ 000040.SZ，剔除金额最小的 000001.SZ ~ 000010.SZ
-        self.assertNotIn("000010.SZ", QMT._WATCH_INSTANCES)
-        self.assertIn("000011.SZ", QMT._WATCH_INSTANCES)
+        self.assertEqual(len(QMT._WATCH_INSTANCES), 35)
+        # 应保留 000006.SZ ~ 000040.SZ，剔除金额最小的 000001.SZ ~ 000005.SZ
+        self.assertNotIn("000005.SZ", QMT._WATCH_INSTANCES)
+        self.assertIn("000006.SZ", QMT._WATCH_INSTANCES)
         self.assertIn("000040.SZ", QMT._WATCH_INSTANCES)
-        self.assertEqual(QMT._SCREEN_STATS["final_truncated_count"], 10)
-        self.assertEqual(len(ctx.subscriptions), 90)
+        self.assertEqual(QMT._SCREEN_STATS["final_truncated_count"], 5)
+        self.assertEqual(len(ctx.subscriptions), 105)
 
     def test_last3s_buyno_matching_out_of_order_multifill_and_sh_fallback(self):
         details = {
@@ -361,7 +361,8 @@ class OpeningAuctionWatchTests(unittest.TestCase):
         r0 = results[0]
         self.assertEqual(r0["l2_detail_status"], "ORDER_AND_TX_MATCHED")
         self.assertEqual(r0["candidate_tag"], "L3S_BIG_GT")
-        self.assertEqual(r0["candidate_grade"], "A")
+        self.assertEqual(r0["candidate_grade"], "S")
+        self.assertIn("l1s_net_amount", r0)
         self.assertEqual(r0["strict_above_filled_count"], 1)  # 订单 2001 拆两笔只计 1 笔大单
         self.assertAlmostEqual(r0["strict_above_filled_amount"], 2_160_000.0, places=2)
         self.assertEqual(r0["strict_above_order_count"], 3)  # 2001, 2002, 以及无编号 200000*11
@@ -594,21 +595,21 @@ class OpeningAuctionWatchTests(unittest.TestCase):
         with mock.patch.object(QMT, "_now_dt", return_value=dt.datetime(2026, 12, 29, 9, 24, 53)):
             QMT._run_stage2_topup_and_subscribe(ctx)
 
-        # 总数应精确补满至 30 只：T1(2) + T1B(2) + LU_WATCH(6) + T2(20) = 30
-        self.assertEqual(len(QMT._WATCH_INSTANCES), 30)
+        # 总数应精确补满至 35 只：T1(2) + T1B(2) + LU_WATCH(3) + T2(28) = 35
+        self.assertEqual(len(QMT._WATCH_INSTANCES), 35)
         self.assertEqual(QMT._SCREEN_STATS["stage2_t1b_count"], 2)
-        self.assertEqual(QMT._SCREEN_STATS["stage2_lu_watch_count"], 6)
-        self.assertEqual(QMT._SCREEN_STATS["stage2_t2_count"], 20)
+        self.assertEqual(QMT._SCREEN_STATS["stage2_lu_watch_count"], 3)
+        self.assertEqual(QMT._SCREEN_STATS["stage2_t2_count"], 28)
         self.assertEqual(QMT._WATCH_INSTANCES["000301.SZ"]["pool_tier"], "T1B_092453")
         self.assertEqual(QMT._WATCH_INSTANCES["000201.SZ"]["pool_tier"], "T1B_092453")
-        # 封死一字中剩余 8 只（000202~000209），按匹配额高保留 000204~000209，剔除 000203
-        self.assertNotIn("000203.SZ", QMT._WATCH_INSTANCES)
-        self.assertIn("000204.SZ", QMT._WATCH_INSTANCES)
+        # 封死一字中剩余 8 只（000202~000209），按匹配额高保留 000207~000209，剔除 000206
+        self.assertNotIn("000206.SZ", QMT._WATCH_INSTANCES)
+        self.assertIn("000207.SZ", QMT._WATCH_INSTANCES)
         self.assertIn("000209.SZ", QMT._WATCH_INSTANCES)
         self.assertEqual(QMT._WATCH_INSTANCES["000209.SZ"]["pool_tier"], "LU_WATCH_092453")
-        # T2 剩余 29 只（000302~000330），保留最大的 20 只（000311~000330），剔除 000310
-        self.assertNotIn("000310.SZ", QMT._WATCH_INSTANCES)
-        self.assertIn("000311.SZ", QMT._WATCH_INSTANCES)
+        # T2 剩余 29 只（000302~000330），保留最大的 28 只（000303~000330），剔除 000302
+        self.assertNotIn("000302.SZ", QMT._WATCH_INSTANCES)
+        self.assertIn("000303.SZ", QMT._WATCH_INSTANCES)
         self.assertEqual(QMT._WATCH_INSTANCES["000330.SZ"]["pool_tier"], "T2_092453")
 
     def test_lu_break_hook_still_locked_anti_split_ab_grading_and_observe_only_sell(self):
@@ -749,7 +750,7 @@ class OpeningAuctionWatchTests(unittest.TestCase):
 
         # 000801.SZ: 封死一字最后 1 秒开板并拐头 +1.5%，A 级 LU_BREAK_HOOK
         r_hook = by_code["000801.SZ"]
-        self.assertEqual(r_hook["candidate_grade"], "A")
+        self.assertEqual(r_hook["candidate_grade"], "S")
         self.assertEqual(r_hook["candidate_tag"], "LU_BREAK_HOOK")
         self.assertTrue(r_hook["lu_break_hook"])
         self.assertAlmostEqual(r_hook["hook_pct"], 1.5, places=4)

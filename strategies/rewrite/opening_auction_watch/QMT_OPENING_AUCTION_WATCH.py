@@ -60,8 +60,8 @@ MIN_OPEN_GAIN = TIER1_MIN_OPEN_GAIN  # 兼容旧常量名
 TIER2_MIN_OPEN_GAIN = 0.02  # 第二梯队补池下限：严格大于 +2%
 EXCLUDE_LOCKED_LIMIT_UP = True  # 第一阶段剔除封死一字，第二阶段按小配额纳观
 KEEP_LIMIT_UP_WITH_UNMATCHED_SELL = True  # 保留涨停价但仍有未匹配卖单（可能开板）
-MAX_WATCH_STOCKS = 30
-MAX_LOCKED_LIMIT_UP_WATCH = 6   # 第二阶段最多为封死一字预留 6 个名额抓尾盘开板拐头
+MAX_WATCH_STOCKS = 35
+MAX_LOCKED_LIMIT_UP_WATCH = 3   # 第二阶段最多为封死一字预留 3 个名额抓尾盘开板拐头
 FULL_TICK_BATCH_SIZE = 500
 L2_SUBSCRIBE_PERIODS = ("l2quote", "l2order", "l2transaction")
 
@@ -75,6 +75,10 @@ TOP_MATCHED_ORDERS_PER_STOCK = 3
 GRADE_A_MIN_OPEN_AMOUNT = 15_000_000.0  # 1500 万
 GRADE_A_MIN_TURNOVER = 0.003            # 0.30% 竞价换手率
 GRADE_A_MIN_FINAL_GAIN = 0.045          # 最终开盘涨幅 >= +4.5%
+GRADE_S_MIN_L1S_ALL_RATIO = 0.50        # S 级：最后 1 秒溢价买入实成 >= 开盘额 50%
+GRADE_S_MIN_LIFT_PCT = 1.5              # S 级：最后 3 秒抬升 >= +1.5%（且最终涨幅 >= +5%）
+GRADE_S_MIN_FINAL_GAIN = 0.05
+SNEAK_UP_MAX_SCREEN_GAIN = 0.05         # SNEAK_UP：筛选时涨幅 < +5% 而最终涨幅 >= +5%
 
 # 关键时间节点（本地交易日时钟）
 PREWARM_SCAN_HMS = (9, 24, 15)
@@ -1671,7 +1675,9 @@ def _compute_stock_result(inst, fallback_tick=None):
     has_tx = inst["auction_tx_count"] > 0
     if has_last3s_order and has_tx:
         l2_detail_status = (
-            "ORDER_AND_TX_MATCHED" if any_buy_no_matched else "ORDER_AND_TX_NO_MATCH"
+            "ORDER_AND_TX_MATCHED"
+            if any_buy_no_matched
+            else ("ORDER_QUEUED_LOCKED" if still_locked_lu else "ORDER_AND_TX_NO_MATCH")
         )
     elif has_last3s_order:
         l2_detail_status = "ORDER_ONLY_NO_TX"
@@ -1716,6 +1722,20 @@ def _compute_stock_result(inst, fallback_tick=None):
     )
     final_gain_strong = final_gain >= GRADE_A_MIN_FINAL_GAIN - GAIN_EPSILON
 
+    sneak_up = bool(
+        not still_locked_lu
+        and float(inst["screen_gain"] or 0.0) < SNEAK_UP_MAX_SCREEN_GAIN - GAIN_EPSILON
+        and final_gain >= SNEAK_UP_MAX_SCREEN_GAIN - GAIN_EPSILON
+    )
+    l1s_net_amount = l1s_all_gt_filled_amount - l1s_sell_filled_amount
+    grade_s_strong = bool(
+        l1s_all_gt_filled_ratio >= GRADE_S_MIN_L1S_ALL_RATIO - GAIN_EPSILON
+        or (
+            price_lift_3s_pct >= GRADE_S_MIN_LIFT_PCT - 1e-6
+            and final_gain >= GRADE_S_MIN_FINAL_GAIN - GAIN_EPSILON
+        )
+    )
+
     candidate_tag = ""
     candidate_grade = ""
     if still_locked_lu:
@@ -1733,6 +1753,8 @@ def _compute_stock_result(inst, fallback_tick=None):
             candidate_tag = "AT_MATCH_FILLED"
         elif lu_break_hook and hook_pct > 1e-6:
             candidate_tag = "LU_BREAK_HOOK"
+        elif sneak_up and l1s_all_gt_filled_amount > 0.0:
+            candidate_tag = "SNEAK_UP"
         elif (
             l2_detail_status in ("TX_ONLY_NO_ORDER", "QUOTE_ONLY")
             and amount_delta_3s > LARGE_ORDER_MIN_AMOUNT + AMOUNT_EPSILON
@@ -1747,9 +1769,10 @@ def _compute_stock_result(inst, fallback_tick=None):
                 "L1S_LU_SWEEP",
                 "L3S_BIG_GT",
                 "LU_BREAK_HOOK",
+                "SNEAK_UP",
             )
             if grade_a_eligible_tag and liq_ok and final_gain_strong:
-                candidate_grade = "A"
+                candidate_grade = "S" if grade_s_strong else "A"
             else:
                 candidate_grade = "B"
 
@@ -1775,6 +1798,8 @@ def _compute_stock_result(inst, fallback_tick=None):
         "tail_min_gain_pct": tail_min_gain_pct,
         "hook_pct": hook_pct,
         "lu_break_hook": lu_break_hook,
+        "sneak_up": sneak_up,
+        "l1s_net_amount": l1s_net_amount,
         "last3s_buy_order_count": len(last3s_orders),
         "all_last3s_buy_order_amount": all_last3s_buy_order_amount,
         "all_last3s_buy_filled_amount": all_last3s_buy_filled_amount,
@@ -1822,7 +1847,9 @@ def _compute_stock_result(inst, fallback_tick=None):
 
 
 def _rank_sort_key(row):
-    if row["candidate_grade"] == "A":
+    if row["candidate_grade"] == "S":
+        grade_score = 3
+    elif row["candidate_grade"] == "A":
         grade_score = 2
     elif row["candidate_grade"] == "B":
         grade_score = 1
@@ -1883,13 +1910,14 @@ def _finalize_and_report(C):
                 )
             )
 
+    grade_s = [row for row in results if row["candidate_grade"] == "S"]
     grade_a = [row for row in results if row["candidate_grade"] == "A"]
     grade_b = [row for row in results if row["candidate_grade"] == "B"]
     still_locked = [row for row in results if row["still_locked_lu"]]
 
     _log(
         "[AUCTION_WATCH_SUMMARY] raw=%d main_board=%d static_le_100yi=%d "
-        "stage1=%d stage2=%d watched=%d grade_a=%d grade_b=%d still_locked_lu=%d "
+        "stage1=%d stage2=%d watched=%d grade_s=%d grade_a=%d grade_b=%d still_locked_lu=%d "
         "callbacks=quote:%d,order:%d,tx:%d l2_status=%s"
         % (
             _SCREEN_STATS.get("raw_sector_count", 0),
@@ -1898,6 +1926,7 @@ def _finalize_and_report(C):
             _SCREEN_STATS.get("stage1_selected_count", 0),
             _SCREEN_STATS.get("stage2_added_count", 0),
             len(results),
+            len(grade_s),
             len(grade_a),
             len(grade_b),
             len(still_locked),
@@ -1932,7 +1961,7 @@ def _finalize_and_report(C):
             "open_amt=%s to=%.2f%% l1s_big=%s(cnt=%d) l1s_mid=%s(cnt=%d) "
             "l1s_all=%s(pct=%.1f%%,prem=+%.2f%%) l1s_lu=%s(cnt=%d) "
             "strict_gt_fill=%s(cnt=%d,pct=%.1f%%,ord=%s/%d) ge_fill=%s(cnt=%d) "
-            "l1s_sell=%s d3s=%s(pct=%.1f%%,lift=%+.2f%%) hook=%+.2f%% lu_hook=%s "
+            "l1s_sell=%s l1s_net=%s sneak=%s d3s=%s(pct=%.1f%%,lift=%+.2f%%) hook=%+.2f%% lu_hook=%s "
             "status=%s tag=%s max_delay_ms=%s/%s top_orders=[%s]"
             % (
                 rank,
@@ -1962,6 +1991,8 @@ def _finalize_and_report(C):
                 _format_wan(row["ge_match_filled_amount"]),
                 row["ge_match_filled_count"],
                 _format_wan(row["l1s_sell_filled_amount"]),
+                _format_wan(row["l1s_net_amount"]),
+                "Y" if row["sneak_up"] else "N",
                 _format_wan(row["amount_delta_3s"]),
                 row["amount_delta_3s_ratio"] * 100.0,
                 row["price_lift_3s_pct"],
@@ -2001,6 +2032,10 @@ def _finalize_and_report(C):
         )
 
     _log(
+        "[AUCTION_WATCH_CANDIDATES_S] count=%d list=%s"
+        % (len(grade_s), _format_candidate_list(grade_s))
+    )
+    _log(
         "[AUCTION_WATCH_CANDIDATES_A] count=%d list=%s"
         % (len(grade_a), _format_candidate_list(grade_a))
     )
@@ -2009,8 +2044,13 @@ def _finalize_and_report(C):
         % (len(grade_b), _format_candidate_list(grade_b))
     )
     _log(
-        "[AUCTION_WATCH_CANDIDATES] total=%d grade_a=%d grade_b=%d"
-        % (len(grade_a) + len(grade_b), len(grade_a), len(grade_b))
+        "[AUCTION_WATCH_CANDIDATES] total=%d grade_s=%d grade_a=%d grade_b=%d"
+        % (
+            len(grade_s) + len(grade_a) + len(grade_b),
+            len(grade_s),
+            len(grade_a),
+            len(grade_b),
+        )
     )
 
     return results
