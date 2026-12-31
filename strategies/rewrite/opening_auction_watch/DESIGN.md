@@ -67,3 +67,14 @@
 - 新增 `l1s_net`（最后 1 秒溢价买入实成 - 主动压价卖出实成）：纯观察，不参与分级。
 - 封死一字股的 `ORDER_AND_TX_NO_MATCH` 改记为 `ORDER_QUEUED_LOCKED`（队列排在封单后，属预期），不再进入 `BUYNO_DIAG`。
 - 新增日志 `[AUCTION_WATCH_CANDIDATES_S]`，`SUMMARY`/`CANDIDATES` 增加 `grade_s`。
+
+## v2.2 调整（2026-12-31 盘中复盘后，不放宽门槛）
+
+- **S 级新增绝对火力通道**（仅在已过 A 级门槛内提级，不增加候选总数）：`l1s_big >= 500w` 且 `l1s_net >= 500w` 且 `lift > 0` 可升为 `S`（对应 `600241.SH 时代万恒`）。
+- **纯观测标签 `obs=`**（写入 `[AUCTION_WATCH_RANK]`，不改变 `A`/`S`/`B` 门槛和候选数）：
+  - `L1S_RATIO_SURGE`：`l1s_all_pct >= 50%`、`l1s_net > 0`、`lift >= +0.5%`、`open_amt >= 300w`；
+  - `LU_OPEN_HOLD`：曾封板尾盘开板后仍高开 `>= +7%`、流动性达标、`l1s_sell <= min(100w, open_amt * 5%)`；
+  - `SELL_DOM`：`l1s_net < 0` 且 `lift < 0`。
+- **同级排序优化**：`_rank_sort_key` 在同一分级内将 `SELL_DOM` 排在非卖压主导标的之后，并加入 `l1s_net` 作为次级 tie-break。
+- **`top_orders` 拆单回退**：无单笔 `>100w` 成交单时，回退展示前 3 笔最后 1 秒 `>=30w` 溢价成交单并标记 `,MID`（解决 `L1S_SPLIT_GT` 盲区）。
+

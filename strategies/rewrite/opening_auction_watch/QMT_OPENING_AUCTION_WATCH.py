@@ -78,7 +78,17 @@ GRADE_A_MIN_FINAL_GAIN = 0.045          # 最终开盘涨幅 >= +4.5%
 GRADE_S_MIN_L1S_ALL_RATIO = 0.50        # S 级：最后 1 秒溢价买入实成 >= 开盘额 50%
 GRADE_S_MIN_LIFT_PCT = 1.5              # S 级：最后 3 秒抬升 >= +1.5%（且最终涨幅 >= +5%）
 GRADE_S_MIN_FINAL_GAIN = 0.05
+GRADE_S_MIN_L1S_BIG_AMOUNT = 5_000_000.0  # S 级绝对火力：最后 1 秒单笔大单溢价实成 >= 500 万
+GRADE_S_MIN_L1S_NET_AMOUNT = 5_000_000.0  # S 级绝对火力：最后 1 秒净抢筹 >= 500 万
 SNEAK_UP_MAX_SCREEN_GAIN = 0.05         # SNEAK_UP：筛选时涨幅 < +5% 而最终涨幅 >= +5%
+
+# 纯观测标签参考线（不放宽 A/S/B 门槛，不扩大精选候选数量）
+OBS_RATIO_SURGE_MIN_RATIO = 0.50        # 最后 1 秒溢价买入实成 >= 开盘额 50%
+OBS_RATIO_SURGE_MIN_LIFT_PCT = 0.5      # 最后 3 秒抬升 >= +0.5%
+OBS_RATIO_SURGE_MIN_OPEN_AMOUNT = 3_000_000.0  # 开盘额 >= 300 万
+OBS_LU_OPEN_HOLD_MIN_GAIN = 0.07        # 曾封板尾盘开板后仍高开 >= +7%
+OBS_LU_OPEN_HOLD_MAX_SELL_AMOUNT = 1_000_000.0  # 最后 1 秒主动卖压 <= 100 万
+OBS_LU_OPEN_HOLD_MAX_SELL_RATIO = 0.05  # 且 <= 开盘额 5%
 
 # 关键时间节点（本地交易日时钟）
 PREWARM_SCAN_HMS = (9, 24, 15)
@@ -1576,6 +1586,7 @@ def _compute_stock_result(inst, fallback_tick=None):
     l1s_lu_filled_amount = 0.0
 
     matched_large_details = []
+    matched_mid_details = []
 
     for rec in last3s_orders:
         order_price = rec["price"]
@@ -1610,6 +1621,24 @@ def _compute_stock_result(inst, fallback_tick=None):
                 if rec["is_mid_or_large"]:
                     l1s_mid_gt_filled_count += 1
                     l1s_mid_gt_filled_amount += filled_amt
+                    if not rec["is_large"]:
+                        mid_fill_ratio = (
+                            min(1.0, filled_vol / rec["volume"])
+                            if rec["volume"] > 0.0
+                            else 0.0
+                        )
+                        matched_mid_details.append({
+                            "entrust_no": entrust_no,
+                            "event_sec": rec["event_sec"],
+                            "price": order_price,
+                            "order_amount": order_amt,
+                            "filled_amount": filled_amt,
+                            "fill_ratio": mid_fill_ratio,
+                            "strict_above": is_strict_above,
+                            "is_last1s": is_last1s,
+                            "is_limit_up_bid": is_limit_up_bid,
+                            "is_mid": True,
+                        })
 
         if not rec["is_large"]:
             continue
@@ -1653,6 +1682,18 @@ def _compute_stock_result(inst, fallback_tick=None):
             -item["filled_amount"],
             item["event_sec"],
         )
+    )
+    matched_mid_details.sort(
+        key=lambda item: (
+            -item["is_last1s"],
+            -item["filled_amount"],
+            item["event_sec"],
+        )
+    )
+    top_order_details = (
+        matched_large_details[:TOP_MATCHED_ORDERS_PER_STOCK]
+        if matched_large_details
+        else matched_mid_details[:TOP_MATCHED_ORDERS_PER_STOCK]
     )
 
     # 5. 纯观测：最后 1 秒主动压价卖单实成额（sellNo 匹配，不参与筛选/排序）
@@ -1734,7 +1775,40 @@ def _compute_stock_result(inst, fallback_tick=None):
             price_lift_3s_pct >= GRADE_S_MIN_LIFT_PCT - 1e-6
             and final_gain >= GRADE_S_MIN_FINAL_GAIN - GAIN_EPSILON
         )
+        or (
+            l1s_gt_filled_amount >= GRADE_S_MIN_L1S_BIG_AMOUNT - AMOUNT_EPSILON
+            and l1s_net_amount >= GRADE_S_MIN_L1S_NET_AMOUNT - AMOUNT_EPSILON
+            and price_lift_3s_pct > 1e-6
+        )
     )
+    sell_dom = bool(
+        not still_locked_lu
+        and l1s_net_amount < -AMOUNT_EPSILON
+        and price_lift_3s_pct < -1e-6
+    )
+    obs_flags = []
+    if (
+        not still_locked_lu
+        and l1s_all_gt_filled_ratio >= OBS_RATIO_SURGE_MIN_RATIO - GAIN_EPSILON
+        and l1s_net_amount > AMOUNT_EPSILON
+        and price_lift_3s_pct >= OBS_RATIO_SURGE_MIN_LIFT_PCT - 1e-6
+        and final_open_amount >= OBS_RATIO_SURGE_MIN_OPEN_AMOUNT - AMOUNT_EPSILON
+    ):
+        obs_flags.append("L1S_RATIO_SURGE")
+    if (
+        lu_broke_open
+        and final_gain >= OBS_LU_OPEN_HOLD_MIN_GAIN - GAIN_EPSILON
+        and liq_ok
+        and l1s_sell_filled_amount
+        <= min(
+            OBS_LU_OPEN_HOLD_MAX_SELL_AMOUNT,
+            final_open_amount * OBS_LU_OPEN_HOLD_MAX_SELL_RATIO,
+        )
+        + AMOUNT_EPSILON
+    ):
+        obs_flags.append("LU_OPEN_HOLD")
+    if sell_dom:
+        obs_flags.append("SELL_DOM")
 
     candidate_tag = ""
     candidate_grade = ""
@@ -1831,9 +1905,12 @@ def _compute_stock_result(inst, fallback_tick=None):
         "ge_match_filled_amount": ge_match_filled_amount,
         "ge_match_filled_ratio": ge_match_filled_ratio,
         "matched_large_details": matched_large_details[:TOP_MATCHED_ORDERS_PER_STOCK],
+        "top_order_details": top_order_details,
         "l2_detail_status": l2_detail_status,
         "candidate_grade": candidate_grade,
         "candidate_tag": candidate_tag,
+        "sell_dom": sell_dom,
+        "obs_flags": obs_flags,
         "quote_callbacks": inst["quote_callbacks"],
         "order_callbacks": inst["order_callbacks"],
         "order_before_window": inst["order_before_window"],
@@ -1859,11 +1936,13 @@ def _rank_sort_key(row):
         grade_score = 0
     return (
         -grade_score,
+        1 if row.get("sell_dom") else 0,
         -row["l1s_gt_filled_amount"],
         -row["l1s_mid_gt_filled_amount"],
         -row["strict_above_filled_amount"],
         -row["l1s_lu_filled_amount"],
         -row["ge_match_filled_amount"],
+        -row.get("l1s_net_amount", 0.0),
         -row["amount_delta_3s"],
         -row["final_open_amount"],
         row["code"],
@@ -1941,9 +2020,10 @@ def _finalize_and_report(C):
 
     for rank, row in enumerate(results, 1):
         top_orders_text = "none"
-        if row["matched_large_details"]:
+        detail_items = row.get("top_order_details") or row["matched_large_details"]
+        if detail_items:
             top_orders_text = ";".join(
-                "%s@%s(px=%.2f%s,ord=%s,fill=%s,r=%.0f%%%s)"
+                "%s@%s(px=%.2f%s,ord=%s,fill=%s,r=%.0f%%%s%s)"
                 % (
                     item["entrust_no"] or "no_id",
                     _format_hms_ms(item["event_sec"]),
@@ -1953,16 +2033,18 @@ def _finalize_and_report(C):
                     _format_wan(item["filled_amount"]),
                     item["fill_ratio"] * 100.0,
                     ",LU" if item["is_limit_up_bid"] else "",
+                    ",MID" if item.get("is_mid") else "",
                 )
-                for item in row["matched_large_details"]
+                for item in detail_items
             )
+        obs_text = ",".join(row["obs_flags"]) if row.get("obs_flags") else "none"
         _log(
             "[AUCTION_WATCH_RANK] #%02d [%s] %s tier=%s mv=%s gain=%.2f%%->%.2f%% px=%.2f "
             "open_amt=%s to=%.2f%% l1s_big=%s(cnt=%d) l1s_mid=%s(cnt=%d) "
             "l1s_all=%s(pct=%.1f%%,prem=+%.2f%%) l1s_lu=%s(cnt=%d) "
             "strict_gt_fill=%s(cnt=%d,pct=%.1f%%,ord=%s/%d) ge_fill=%s(cnt=%d) "
             "l1s_sell=%s l1s_net=%s sneak=%s d3s=%s(pct=%.1f%%,lift=%+.2f%%) hook=%+.2f%% lu_hook=%s "
-            "status=%s tag=%s max_delay_ms=%s/%s top_orders=[%s]"
+            "status=%s tag=%s obs=%s max_delay_ms=%s/%s top_orders=[%s]"
             % (
                 rank,
                 row["candidate_grade"] or "-",
@@ -2000,6 +2082,7 @@ def _finalize_and_report(C):
                 "Y" if row["lu_break_hook"] else "N",
                 row["l2_detail_status"],
                 row["candidate_tag"] or "NONE",
+                obs_text,
                 "%.0f" % row["max_order_delay_ms"]
                 if row["max_order_delay_ms"] is not None
                 else "n/a",

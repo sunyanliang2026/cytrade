@@ -762,6 +762,131 @@ class OpeningAuctionWatchTests(unittest.TestCase):
         self.assertEqual(r_lock["candidate_grade"], "")
         self.assertEqual(results[-1]["code"], "000802.SZ")
 
+    def test_v22_s_firepower_mid_fallback_obs_flags_and_sell_dom_sort(self):
+        details = {
+            "600241.SH": {"InstrumentName": "万恒测试", "PreClose": 10.0, "UpStopPrice": 11.0, "FloatVolume": 220_000_000},
+            "002116.SZ": {"InstrumentName": "海诚测试", "PreClose": 10.0, "UpStopPrice": 11.0, "FloatVolume": 350_000_000},
+            "001208.SZ": {"InstrumentName": "线缆测试", "PreClose": 10.0, "UpStopPrice": 11.0, "FloatVolume": 340_000_000},
+            "001257.SZ": {"InstrumentName": "盛龙测试", "PreClose": 10.0, "UpStopPrice": 11.0, "FloatVolume": 280_000_000},
+            "000890.SZ": {"InstrumentName": "法尔测试", "PreClose": 10.0, "UpStopPrice": 11.0, "FloatVolume": 150_000_000},
+            "600665.SH": {"InstrumentName": "天地测试", "PreClose": 10.0, "UpStopPrice": 11.0, "FloatVolume": 260_000_000},
+        }
+        ticks = {
+            "600241.SH": {"bidPrice": [10.34, 0], "askPrice": [10.34, 0], "bidVol": [5000, 0], "askVol": [5000, 0]},
+            "002116.SZ": {"bidPrice": [10.90, 0], "askPrice": [10.90, 0], "bidVol": [8000, 0], "askVol": [8000, 0]},
+            "001208.SZ": {"bidPrice": [10.37, 0], "askPrice": [10.37, 0], "bidVol": [2000, 0], "askVol": [2000, 0]},
+            "001257.SZ": {"bidPrice": [10.21, 0], "askPrice": [10.21, 0], "bidVol": [4000, 0], "askVol": [4000, 0]},
+            "000890.SZ": {"bidPrice": [10.55, 0], "askPrice": [10.55, 0], "bidVol": [3000, 0], "askVol": [3000, 0]},
+            "600665.SH": {"bidPrice": [11.00, 0], "askPrice": [11.00, 0], "bidVol": [8000, 0], "askVol": [8000, 500]},
+        }
+        ctx = FakeContext(sectors={"沪深A股": list(details.keys())}, details=details, full_ticks=ticks)
+        with mock.patch.object(QMT, "_now_dt", return_value=dt.datetime(2026, 12, 31, 9, 24, 35)):
+            QMT.init(ctx)
+        with mock.patch.object(QMT, "_now_dt", return_value=dt.datetime(2026, 12, 31, 9, 24, 53)):
+            QMT._run_stage2_topup_and_subscribe(ctx)
+
+        # 1) 600241.SH：绝对火力型 S 级（open=+4.6%，lift=+1.2%，l1s_all_ratio=25% < 50%，但 l1s_big=627.6w >= 500w 且 l1s_net=627.6w >= 500w）
+        ctx.emit("600241.SH", "l2quote", {"600241.SH": {"time": "20261231092457000", "bidPrice": [10.34], "askPrice": [10.34], "amount": 18_000_000.0}})
+        ctx.emit("600241.SH", "l2order", {
+            "600241.SH": [
+                {"time": "20261231092459500", "entrustNo": "W1", "entrustDirection": "B", "price": 10.60, "volume": 300000},
+                {"time": "20261231092459800", "entrustNo": "W2", "entrustDirection": "B", "price": 10.65, "volume": 300000},
+            ]
+        })
+        ctx.emit("600241.SH", "l2transaction", {
+            "600241.SH": [
+                {"time": "20261231092500100", "tradeIndex": 1, "buyNo": "W1", "sellNo": "SW1", "tradeFlag": 2, "price": 10.46, "volume": 300000},
+                {"time": "20261231092500100", "tradeIndex": 2, "buyNo": "W2", "sellNo": "SW2", "tradeFlag": 2, "price": 10.46, "volume": 300000},
+            ]
+        })
+        ctx.emit("600241.SH", "l2quote", {"600241.SH": {"time": "20261231092501000", "open": 10.46, "lastPrice": 10.46, "amount": 25_000_000.0, "bidPrice": [10.46], "askPrice": [10.47]}})
+
+        # 2) 002116.SZ：纯拆单 L1S_SPLIT_GT（无 >100w 单笔），top_orders 回退展示 ,MID
+        orders_hc = []
+        txs_hc = []
+        for k in range(1, 6):
+            orders_hc.append({"time": f"20261231092459{k}00", "entrustNo": f"HC{k}", "entrustDirection": "B", "price": 11.00, "volume": 50000})
+            txs_hc.append({"time": "20261231092500100", "tradeIndex": 10 + k, "buyNo": f"HC{k}", "sellNo": f"HCS{k}", "tradeFlag": 2, "price": 10.95, "volume": 50000})
+        ctx.emit("002116.SZ", "l2order", {"002116.SZ": orders_hc})
+        ctx.emit("002116.SZ", "l2transaction", {"002116.SZ": txs_hc})
+        ctx.emit("002116.SZ", "l2quote", {"002116.SZ": {"time": "20261231092501000", "open": 10.95, "lastPrice": 10.95, "amount": 20_000_000.0, "bidPrice": [10.95], "askPrice": [10.96]}})
+
+        # 3) 001208.SZ：B 级 AT_MATCH_FILLED + 缩量高占比净买入（L1S_RATIO_SURGE，非 SELL_DOM）
+        ctx.emit("001208.SZ", "l2quote", {"001208.SZ": {"time": "20261231092457000", "bidPrice": [10.37], "askPrice": [10.37], "amount": 1_800_000.0}})
+        xl_orders = [{"time": "20261231092459500", "entrustNo": "XL_AT", "entrustDirection": "B", "price": 10.46, "volume": 100000}]
+        xl_txs = [{"time": "20261231092500100", "tradeIndex": 20, "buyNo": "XL_AT", "sellNo": "XLS0", "tradeFlag": 2, "price": 10.46, "volume": 25000}]
+        for k in range(1, 11):
+            xl_orders.append({"time": f"20261231092459{k:02d}0", "entrustNo": f"XL_S{k}", "entrustDirection": "B", "price": 10.60, "volume": 22000})
+            xl_txs.append({"time": "20261231092500100", "tradeIndex": 20 + k, "buyNo": f"XL_S{k}", "sellNo": f"XLS{k}", "tradeFlag": 2, "price": 10.46, "volume": 22000})
+        ctx.emit("001208.SZ", "l2order", {"001208.SZ": xl_orders})
+        ctx.emit("001208.SZ", "l2transaction", {"001208.SZ": xl_txs})
+        ctx.emit("001208.SZ", "l2quote", {"001208.SZ": {"time": "20261231092501000", "open": 10.46, "lastPrice": 10.46, "amount": 4_200_000.0, "bidPrice": [10.46], "askPrice": [10.47]}})
+
+        # 4) 001257.SZ：B 级 L3S_BIG_GT 但 SELL_DOM（l1s_net < 0 且 lift < 0），B 级内应排在 001208.SZ 之后
+        ctx.emit("001257.SZ", "l2quote", {"001257.SZ": {"time": "20261231092457000", "bidPrice": [10.22], "askPrice": [10.22], "amount": 10_000_000.0}})
+        ctx.emit("001257.SZ", "l2order", {
+            "001257.SZ": [
+                {"time": "20261231092457500", "entrustNo": "SL_B", "entrustDirection": "B", "price": 10.30, "volume": 150000},
+                {"time": "20261231092459500", "entrustNo": "SL_S", "entrustDirection": "S", "price": 10.10, "volume": 200000},
+            ]
+        })
+        ctx.emit("001257.SZ", "l2transaction", {
+            "001257.SZ": [
+                {"time": "20261231092500100", "tradeIndex": 31, "buyNo": "SL_B", "sellNo": "SLX1", "tradeFlag": 2, "price": 10.15, "volume": 150000},
+                {"time": "20261231092500100", "tradeIndex": 32, "buyNo": "SLX2", "sellNo": "SL_S", "tradeFlag": 2, "price": 10.15, "volume": 200000},
+            ]
+        })
+        ctx.emit("001257.SZ", "l2quote", {"001257.SZ": {"time": "20261231092501000", "open": 10.15, "lastPrice": 10.15, "amount": 16_000_000.0, "bidPrice": [10.15], "askPrice": [10.16]}})
+
+        # 5) 000890.SZ：无 tag（NONE），不放宽进 A/S/B，但应打纯观测标签 L1S_RATIO_SURGE
+        ctx.emit("000890.SZ", "l2quote", {"000890.SZ": {"time": "20261231092457000", "bidPrice": [10.55], "askPrice": [10.55], "amount": 2_000_000.0}})
+        fr_orders = []
+        fr_txs = []
+        for k in range(1, 13):
+            fr_orders.append({"time": f"20261231092459{k:02d}0", "entrustNo": f"FR{k}", "entrustDirection": "B", "price": 10.95, "volume": 23000})
+            fr_txs.append({"time": "20261231092500100", "tradeIndex": 40 + k, "buyNo": f"FR{k}", "sellNo": f"FRS{k}", "tradeFlag": 2, "price": 10.86, "volume": 23000})
+        ctx.emit("000890.SZ", "l2order", {"000890.SZ": fr_orders})
+        ctx.emit("000890.SZ", "l2transaction", {"000890.SZ": fr_txs})
+        ctx.emit("000890.SZ", "l2quote", {"000890.SZ": {"time": "20261231092501000", "open": 10.86, "lastPrice": 10.86, "amount": 5_000_000.0, "bidPrice": [10.86], "askPrice": [10.87]}})
+
+        # 6) 600665.SH：曾封板开板高开 >= 7% 且轻抛压，不放宽进 A/S/B，打纯观测标签 LU_OPEN_HOLD
+        ctx.emit("600665.SH", "l2order", {"600665.SH": {"time": "20261231092459500", "entrustNo": "TD_S", "entrustDirection": "S", "price": 10.70, "volume": 10000}})
+        ctx.emit("600665.SH", "l2transaction", {"600665.SH": {"time": "20261231092500100", "tradeIndex": 51, "buyNo": "TDB", "sellNo": "TD_S", "tradeFlag": 2, "price": 10.72, "volume": 10000}})
+        ctx.emit("600665.SH", "l2quote", {"600665.SH": {"time": "20261231092501000", "open": 10.72, "lastPrice": 10.72, "amount": 22_000_000.0, "bidPrice": [10.72], "askPrice": [10.73]}})
+
+        with mock.patch.object(QMT, "_now_dt", return_value=dt.datetime(2026, 12, 31, 9, 26, 0)):
+            results = QMT._finalize_and_report(ctx)
+
+        by_code = {row["code"]: row for row in results}
+        order = [row["code"] for row in results]
+
+        self.assertEqual(by_code["600241.SH"]["candidate_grade"], "S")
+        self.assertEqual(by_code["002116.SZ"]["candidate_grade"], "A")
+        self.assertEqual(by_code["002116.SZ"]["candidate_tag"], "L1S_SPLIT_GT")
+        self.assertEqual(by_code["002116.SZ"]["matched_large_details"], [])
+        self.assertEqual(len(by_code["002116.SZ"]["top_order_details"]), 3)
+        self.assertTrue(all(item.get("is_mid") for item in by_code["002116.SZ"]["top_order_details"]))
+
+        # B 级内：无 SELL_DOM 的 001208.SZ 排在 SELL_DOM 的 001257.SZ 前面
+        self.assertEqual(by_code["001208.SZ"]["candidate_grade"], "B")
+        self.assertEqual(by_code["001257.SZ"]["candidate_grade"], "B")
+        self.assertIn("SELL_DOM", by_code["001257.SZ"]["obs_flags"])
+        self.assertLess(order.index("001208.SZ"), order.index("001257.SZ"))
+
+        # 不放宽门槛：000890.SZ 与 600665.SH 仍无 A/S/B 分级，仅记录 obs 观测标签
+        self.assertEqual(by_code["000890.SZ"]["candidate_grade"], "")
+        self.assertIn("L1S_RATIO_SURGE", by_code["000890.SZ"]["obs_flags"])
+        self.assertEqual(by_code["600665.SH"]["candidate_grade"], "")
+        self.assertIn("LU_OPEN_HOLD", by_code["600665.SH"]["obs_flags"])
+
+        rank_hc = [line for line in self.logs if "[AUCTION_WATCH_RANK]" in line and "002116.SZ" in line][0]
+        self.assertIn(",MID", rank_hc)
+        rank_fr = [line for line in self.logs if "[AUCTION_WATCH_RANK]" in line and "000890.SZ" in line][0]
+        self.assertIn("obs=L1S_RATIO_SURGE", rank_fr)
+        rank_td = [line for line in self.logs if "[AUCTION_WATCH_RANK]" in line and "600665.SH" in line][0]
+        self.assertIn("obs=LU_OPEN_HOLD", rank_td)
+
 
 if __name__ == "__main__":
     unittest.main()
+
