@@ -102,8 +102,10 @@ class OpeningAuctionWatchTests(unittest.TestCase):
             sectors={
                 "沪深A股": [
                     "000001.SZ",  # 主板，流通市值 50 亿 -> 保留
-                    "600100.SH",  # 主板，FloatVolumn 拼写，流通市值 100 亿整 -> 保留
-                    "600200.SH",  # 主板，流通市值 101 亿 -> 剔除
+                    "600099.SH",  # 主板，流通市值 19 亿 -> 剔除 (mv_below_min)
+                    "600100.SH",  # 主板，FloatVolumn 拼写，流通市值 200 亿整 -> 保留
+                    "600101.SH",  # 主板，流通市值 20 亿整 -> 保留
+                    "600200.SH",  # 主板，流通市值 201 亿 -> 剔除 (mv_over_max)
                     "002001.SZ",  # ST -> 剔除
                     "000002.SZ",  # 显式停牌 -> 剔除
                     "300001.SZ",  # 创业板 -> 剔除
@@ -118,18 +120,32 @@ class OpeningAuctionWatchTests(unittest.TestCase):
                     "FloatVolume": 500_000_000,
                     "InstrumentStatus": 0,
                 },
+                "600099.SH": {
+                    "InstrumentName": "微盘测试",
+                    "PreClose": 10.0,
+                    "UpStopPrice": 11.0,
+                    "FloatVolume": 190_000_000,  # 19 亿
+                    "InstrumentStatus": 0,
+                },
                 "600100.SH": {
                     "InstrumentName": "同方测试",
                     "PreClose": 20.0,
                     "UpStopPrice": 22.0,
-                    "FloatVolumn": 500_000_000,  # 100 亿整
+                    "FloatVolumn": 1_000_000_000,  # 200 亿整
+                    "InstrumentStatus": 0,
+                },
+                "600101.SH": {
+                    "InstrumentName": "边界测试",
+                    "PreClose": 10.0,
+                    "UpStopPrice": 11.0,
+                    "FloatVolume": 200_000_000,  # 20 亿整
                     "InstrumentStatus": 0,
                 },
                 "600200.SH": {
                     "InstrumentName": "大盘测试",
-                    "PreClose": 20.2,
-                    "UpStopPrice": 22.22,
-                    "FloatVolume": 500_000_000,  # 101 亿
+                    "PreClose": 20.1,
+                    "UpStopPrice": 22.11,
+                    "FloatVolume": 1_000_000_000,  # 201 亿
                 },
                 "002001.SZ": {
                     "InstrumentName": "*ST新测试",
@@ -157,7 +173,14 @@ class OpeningAuctionWatchTests(unittest.TestCase):
         with mock.patch.object(QMT, "_now_dt", return_value=dt.datetime(2026, 12, 28, 9, 15, 0)):
             QMT.init(ctx)
 
-        self.assertEqual(sorted(QMT._STATIC_UNIVERSE.keys()), ["000001.SZ", "600100.SH"])
+        self.assertEqual(sorted(QMT._STATIC_UNIVERSE.keys()), ["000001.SZ", "600100.SH", "600101.SH"])
+        self.assertEqual(QMT._SCREEN_STATS["static_drop_reasons"]["mv_below_min"], 1)
+        self.assertEqual(QMT._SCREEN_STATS["static_drop_reasons"]["mv_over_max"], 1)
+        uni_lines = [line for line in self.logs if "[AUCTION_WATCH_UNIVERSE]" in line]
+        self.assertEqual(len(uni_lines), 1)
+        self.assertIn("static_in_mv=3", uni_lines[0])
+        self.assertIn("mv_below_min=1", uni_lines[0])
+        self.assertIn("mv_over_max=1", uni_lines[0])
         self.assertEqual(len(ctx.scheduled), 5)
         self.assertEqual(
             [item["name"] for item in ctx.scheduled],
@@ -495,7 +518,7 @@ class OpeningAuctionWatchTests(unittest.TestCase):
 
     def test_instrument_status_positive_days_filtered_and_trade_index_dedup_and_ascii_logs(self):
         details = {
-            "000301.SZ": {"InstrumentName": "正常股", "PreClose": 10.0, "UpStopPrice": 11.0, "FloatVolume": 200_000_000, "InstrumentStatus": 0},
+            "000301.SZ": {"InstrumentName": "正常股", "PreClose": 10.0, "UpStopPrice": 11.0, "FloatVolume": 250_000_000, "InstrumentStatus": 0},
             "000302.SZ": {"InstrumentName": "负一特殊", "PreClose": 10.0, "UpStopPrice": 11.0, "FloatVolume": 200_000_000, "InstrumentStatus": -1},
             "000303.SZ": {"InstrumentName": "停牌五天", "PreClose": 10.0, "UpStopPrice": 11.0, "FloatVolume": 200_000_000, "InstrumentStatus": 5},
             "000304.SZ": {"InstrumentName": "停牌十八天", "PreClose": 10.0, "UpStopPrice": 11.0, "FloatVolume": 200_000_000, "InstrumentStatus": 18},
@@ -546,7 +569,7 @@ class OpeningAuctionWatchTests(unittest.TestCase):
         cand_a_lines = [line for line in self.logs if "[AUCTION_WATCH_CANDIDATES_A]" in line]
         self.assertEqual(len(rank_lines), 1)
         self.assertEqual(len(cand_a_lines), 1)
-        self.assertIn("mv=20.00yi", rank_lines[0])
+        self.assertIn("mv=25.00yi", rank_lines[0])
         self.assertIn("l1s_big=160.5w(cnt=1)", rank_lines[0])
         self.assertIn("strict_gt_fill=160.5w(cnt=1,pct=16.1%,ord=163.5w/1)", rank_lines[0])
         self.assertIn("ord=163.5w,fill=160.5w,r=100%", rank_lines[0])
@@ -764,11 +787,11 @@ class OpeningAuctionWatchTests(unittest.TestCase):
 
     def test_v22_s_firepower_mid_fallback_obs_flags_and_sell_dom_sort(self):
         details = {
-            "600241.SH": {"InstrumentName": "万恒测试", "PreClose": 10.0, "UpStopPrice": 11.0, "FloatVolume": 220_000_000},
+            "600241.SH": {"InstrumentName": "万恒测试", "PreClose": 10.0, "UpStopPrice": 11.0, "FloatVolume": 260_000_000},
             "002116.SZ": {"InstrumentName": "海诚测试", "PreClose": 10.0, "UpStopPrice": 11.0, "FloatVolume": 350_000_000},
             "001208.SZ": {"InstrumentName": "线缆测试", "PreClose": 10.0, "UpStopPrice": 11.0, "FloatVolume": 340_000_000},
             "001257.SZ": {"InstrumentName": "盛龙测试", "PreClose": 10.0, "UpStopPrice": 11.0, "FloatVolume": 280_000_000},
-            "000890.SZ": {"InstrumentName": "法尔测试", "PreClose": 10.0, "UpStopPrice": 11.0, "FloatVolume": 150_000_000},
+            "000890.SZ": {"InstrumentName": "法尔测试", "PreClose": 10.0, "UpStopPrice": 11.0, "FloatVolume": 210_000_000},
             "600665.SH": {"InstrumentName": "天地测试", "PreClose": 10.0, "UpStopPrice": 11.0, "FloatVolume": 260_000_000},
         }
         ticks = {
@@ -885,6 +908,46 @@ class OpeningAuctionWatchTests(unittest.TestCase):
         self.assertIn("obs=L1S_RATIO_SURGE", rank_fr)
         rank_td = [line for line in self.logs if "[AUCTION_WATCH_RANK]" in line and "600665.SH" in line][0]
         self.assertIn("obs=LU_OPEN_HOLD", rank_td)
+
+    def test_v23_mv_range_sa_floor_and_2000w_liquidity(self):
+        details = {
+            "000901.SZ": {"InstrumentName": "小盘封顶", "PreClose": 10.0, "UpStopPrice": 11.0, "FloatVolume": 220_000_000},  # 22亿 -> 最高 B
+            "000902.SZ": {"InstrumentName": "达标边界", "PreClose": 10.0, "UpStopPrice": 11.0, "FloatVolume": 250_000_000},  # 25亿 -> 可评 A
+            "000903.SZ": {"InstrumentName": "不足两千", "PreClose": 10.0, "UpStopPrice": 11.0, "FloatVolume": 800_000_000},  # 80亿, open=1800w (to=0.225%) -> B
+            "000904.SZ": {"InstrumentName": "足额两千", "PreClose": 10.0, "UpStopPrice": 11.0, "FloatVolume": 800_000_000},  # 80亿, open=2000w -> A
+        }
+        ticks = {
+            code: {"bidPrice": [10.60, 0], "askPrice": [10.60, 0], "bidVol": [5000, 0], "askVol": [5000, 0]}
+            for code in details
+        }
+        ctx = FakeContext(sectors={"沪深A股": list(details.keys())}, details=details, full_ticks=ticks)
+        with mock.patch.object(QMT, "_now_dt", return_value=dt.datetime(2026, 12, 31, 9, 24, 35)):
+            QMT.init(ctx)
+
+        amounts = {
+            "000901.SZ": 25_000_000.0,
+            "000902.SZ": 20_000_000.0,
+            "000903.SZ": 18_000_000.0,
+            "000904.SZ": 20_000_000.0,
+        }
+        for idx, (code, open_amt) in enumerate(amounts.items(), 1):
+            ctx.emit(code, "l2order", {code: {"time": "20261231092459500", "entrustNo": f"MV{idx}", "entrustDirection": "B", "price": 10.80, "volume": 150000}})
+            ctx.emit(code, "l2transaction", {code: {"time": "20261231092500100", "tradeIndex": idx, "buyNo": f"MV{idx}", "sellNo": f"MS{idx}", "tradeFlag": 2, "price": 10.60, "volume": 150000}})
+            ctx.emit(code, "l2quote", {code: {"time": "20261231092501000", "open": 10.60, "lastPrice": 10.60, "amount": open_amt, "bidPrice": [10.60], "askPrice": [10.61]}})
+
+        with mock.patch.object(QMT, "_now_dt", return_value=dt.datetime(2026, 12, 31, 9, 26, 0)):
+            results = QMT._finalize_and_report(ctx)
+
+        by_code = {row["code"]: row for row in results}
+        self.assertEqual(by_code["000901.SZ"]["candidate_grade"], "B")
+        self.assertEqual(by_code["000902.SZ"]["candidate_grade"], "A")
+        self.assertEqual(by_code["000903.SZ"]["candidate_grade"], "B")
+        self.assertEqual(by_code["000904.SZ"]["candidate_grade"], "A")
+
+        init_lines = [line for line in self.logs if "[AUCTION_WATCH_INIT]" in line]
+        self.assertIn("min_mv=20.00yi max_mv=200.00yi sa_min_mv=25.00yi a_min_amt=2000.0w", init_lines[0])
+        summary_lines = [line for line in self.logs if "[AUCTION_WATCH_SUMMARY]" in line]
+        self.assertIn("static_in_mv=4", summary_lines[0])
 
 
 if __name__ == "__main__":

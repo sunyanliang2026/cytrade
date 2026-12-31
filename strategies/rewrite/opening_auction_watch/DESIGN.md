@@ -78,3 +78,10 @@
 - **同级排序优化**：`_rank_sort_key` 在同一分级内将 `SELL_DOM` 排在非卖压主导标的之后，并加入 `l1s_net` 作为次级 tie-break。
 - **`top_orders` 拆单回退**：无单笔 `>100w` 成交单时，回退展示前 3 笔最后 1 秒 `>=30w` 溢价成交单并标记 `,MID`（解决 `L1S_SPLIT_GT` 盲区）。
 
+## v2.3 调整（2026-12-31 午盘讨论后，方案 C）
+
+- **底池流通市值区间**：从 `<= 100亿` 调整为 **`20亿 ~ 200亿`**（`MIN_FLOAT_MARKET_CAP = 20yi`，`MAX_FLOAT_MARKET_CAP = 200yi`），纳入 `中铝国际`、`京北方`、`天融信` 等容量主线核心，剔除 `< 20亿` 高波动微盘；日志字段同步改为 `static_in_mv`、`mv_below_min`、`mv_over_max`。
+- **S/A 级流通市值下限**：新增 `GRADE_A_MIN_FLOAT_MARKET_CAP = 25yi`，处于 `[20亿, 25亿)` 的标的保留在观察池内，但最高仅评 `B` 级。
+- **A/S 级流动性门槛提高**：`open_amt >= 1500w OR turnover >= 0.30%` 提升为 **`open_amt >= 2000w OR turnover >= 0.30%`**。
+
+

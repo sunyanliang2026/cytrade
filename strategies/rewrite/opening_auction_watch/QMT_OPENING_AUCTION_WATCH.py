@@ -51,7 +51,8 @@ OBSERVE_ONLY = True
 SECTOR_CANDIDATES = ("沪深A股",)
 FALLBACK_SECTORS = ("上证A股", "深证A股")
 MAIN_BOARD_PREFIXES = ("000", "001", "002", "003", "600", "601", "603", "605")
-MAX_FLOAT_MARKET_CAP = 10_000_000_000.0  # 100 亿元
+MIN_FLOAT_MARKET_CAP = 2_000_000_000.0   # 20 亿元（底池下限）
+MAX_FLOAT_MARKET_CAP = 20_000_000_000.0  # 200 亿元（底池上限）
 UNIVERSE_SAMPLE_LOG_COUNT = 5
 
 # 两阶段竞价筛选条件
@@ -72,7 +73,8 @@ SPLIT_ORDER_TOTAL_MIN_AMOUNT = 2_000_000.0  # 拆单/涨停扫货触发线：最后 1 秒合计
 TOP_MATCHED_ORDERS_PER_STOCK = 3
 
 # A/B 精选分级参考线（仅用于日志分级高亮，不隐藏完整榜单）
-GRADE_A_MIN_OPEN_AMOUNT = 15_000_000.0  # 1500 万
+GRADE_A_MIN_FLOAT_MARKET_CAP = 2_500_000_000.0  # S/A 级流通市值下限：>= 25 亿元
+GRADE_A_MIN_OPEN_AMOUNT = 20_000_000.0  # 2000 万
 GRADE_A_MIN_TURNOVER = 0.003            # 0.30% 竞价换手率
 GRADE_A_MIN_FINAL_GAIN = 0.045          # 最终开盘涨幅 >= +4.5%
 GRADE_S_MIN_L1S_ALL_RATIO = 0.50        # S 级：最后 1 秒溢价买入实成 >= 开盘额 50%
@@ -667,7 +669,7 @@ def _get_instrument_detail(C, code):
 
 
 def _build_static_universe(C):
-    """盘前锁定：主板 + 非ST/退市/停牌 + 盘前流通市值 <= 100 亿。"""
+    """盘前锁定：主板 + 非ST/退市/停牌 + 盘前流通市值 20~200 亿。"""
     started = time.monotonic()
     _STATIC_UNIVERSE.clear()
     _NAME_MAP.clear()
@@ -686,7 +688,8 @@ def _build_static_universe(C):
         "suspended": 0,
         "missing_pre_close": 0,
         "missing_float_vol": 0,
-        "mv_over_100yi": 0,
+        "mv_below_min": 0,
+        "mv_over_max": 0,
     }
     status_counts = {}
     samples = []
@@ -742,8 +745,11 @@ def _build_static_universe(C):
                 )
             )
 
+        if float_mv < MIN_FLOAT_MARKET_CAP - AMOUNT_EPSILON:
+            drop_reasons["mv_below_min"] += 1
+            continue
         if float_mv > MAX_FLOAT_MARKET_CAP + AMOUNT_EPSILON:
-            drop_reasons["mv_over_100yi"] += 1
+            drop_reasons["mv_over_max"] += 1
             continue
 
         _STATIC_UNIVERSE[code] = {
@@ -762,7 +768,7 @@ def _build_static_universe(C):
     _SCREEN_STATS["static_drop_reasons"] = dict(drop_reasons)
 
     _log(
-        "[AUCTION_WATCH_UNIVERSE] raw=%d main_board=%d static_le_100yi=%d "
+        "[AUCTION_WATCH_UNIVERSE] raw=%d main_board=%d static_in_mv=%d "
         "drops=%s status_dist=%s elapsed_ms=%.1f"
         % (
             len(raw_codes),
@@ -1761,6 +1767,7 @@ def _compute_stock_result(inst, fallback_tick=None):
         final_open_amount >= GRADE_A_MIN_OPEN_AMOUNT - AMOUNT_EPSILON
         or open_turnover >= GRADE_A_MIN_TURNOVER - GAIN_EPSILON
     )
+    mv_ok_sa = float_mv >= GRADE_A_MIN_FLOAT_MARKET_CAP - AMOUNT_EPSILON
     final_gain_strong = final_gain >= GRADE_A_MIN_FINAL_GAIN - GAIN_EPSILON
 
     sneak_up = bool(
@@ -1845,7 +1852,7 @@ def _compute_stock_result(inst, fallback_tick=None):
                 "LU_BREAK_HOOK",
                 "SNEAK_UP",
             )
-            if grade_a_eligible_tag and liq_ok and final_gain_strong:
+            if grade_a_eligible_tag and mv_ok_sa and liq_ok and final_gain_strong:
                 candidate_grade = "S" if grade_s_strong else "A"
             else:
                 candidate_grade = "B"
@@ -1995,7 +2002,7 @@ def _finalize_and_report(C):
     still_locked = [row for row in results if row["still_locked_lu"]]
 
     _log(
-        "[AUCTION_WATCH_SUMMARY] raw=%d main_board=%d static_le_100yi=%d "
+        "[AUCTION_WATCH_SUMMARY] raw=%d main_board=%d static_in_mv=%d "
         "stage1=%d stage2=%d watched=%d grade_s=%d grade_a=%d grade_b=%d still_locked_lu=%d "
         "callbacks=quote:%d,order:%d,tx:%d l2_status=%s"
         % (
@@ -2228,14 +2235,19 @@ def init(C):
     _CALLBACK_COUNTS.update({"l2quote": 0, "l2order": 0, "l2transaction": 0})
 
     _log(
-        "[AUCTION_WATCH_INIT] day=%s observe_only=%s max_mv=%s t1_gain=>%.1f%% "
+        "[AUCTION_WATCH_INIT] day=%s observe_only=%s min_mv=%s max_mv=%s sa_min_mv=%s "
+        "a_min_amt=%s a_min_to=%.2f%% t1_gain=>%.1f%% "
         "t2_gain=>%.1f%% lu_watch_cap=%d cap=%d big=>%s mid=>=%s split=>=%s "
         "stage1=%02d:%02d:%02d stage2=%02d:%02d:%02d summary=%02d:%02d:%02d "
         "cleanup=%02d:%02d:%02d log_only=True"
         % (
             _DAY,
             OBSERVE_ONLY,
+            _format_yi(MIN_FLOAT_MARKET_CAP),
             _format_yi(MAX_FLOAT_MARKET_CAP),
+            _format_yi(GRADE_A_MIN_FLOAT_MARKET_CAP),
+            _format_wan(GRADE_A_MIN_OPEN_AMOUNT),
+            GRADE_A_MIN_TURNOVER * 100.0,
             TIER1_MIN_OPEN_GAIN * 100.0,
             TIER2_MIN_OPEN_GAIN * 100.0,
             MAX_LOCKED_LIMIT_UP_WATCH,
