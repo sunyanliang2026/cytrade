@@ -83,6 +83,10 @@ L2ORDER_DRAIN_LOG_INTERVAL_SECONDS = 1.0
 L2ORDER_RESUBSCRIBE_MAX_ATTEMPTS = 2
 QUEUE_CAPTURE_FALLBACK_SECONDS = 1.0
 QUEUE_CANCEL_RATIO_THRESHOLD = 0.70
+QUEUE_CANCEL_RATIO_CANCEL_REASON = (
+    "queue_cancel_ratio_exceeded_%dpct" %
+    int(round(QUEUE_CANCEL_RATIO_THRESHOLD * 100.0))
+)
 QUEUE_CANCEL_RATIO_2MIN_WINDOW_SECONDS = 120.0
 QUEUE_CANCEL_RATIO_2MIN_THRESHOLD = 0.45
 QUEUE_CANCEL_RATIO_2MIN_CANCEL_REASON = (
@@ -2144,7 +2148,7 @@ def _queue_cancel_ratio_check(inst, ContextInfo=None):
              _stock_label(inst["code"], inst), int(cancelled_volume),
              int(total_volume), 100.0 * cancelled_volume / total_volume,
              QUEUE_CANCEL_RATIO_THRESHOLD * 100.0))
-    _request_cancel(inst, "queue_cancel_ratio_exceeded_50pct", ContextInfo)
+    _request_cancel(inst, QUEUE_CANCEL_RATIO_CANCEL_REASON, ContextInfo)
     return True
 
 
@@ -2869,8 +2873,9 @@ def _submit(inst, reason, trigger_order_key=None, trigger_order=None):
             _queue_capture_finish(inst, "main_submit_rejected")
             return False
         if str(inst.get("code") or "").upper().endswith(".SZ"):
-            transaction_registered = (
+            was_pre_subscribed = (
                 "l2transaction" in inst.get("sub_periods", {}).values())
+            transaction_registered = was_pre_subscribed
             if not transaction_registered:
                 transaction_registered = _subscribe_l2transaction_after_order(
                     _C, inst, passorder_returned_at, order_result)
@@ -2879,8 +2884,7 @@ def _submit(inst, reason, trigger_order_key=None, trigger_order=None):
                 _log("[L2TRANSACTION_MONITOR_ARMED] code=%s trigger_order=%s "
                      "pre_subscribed=%s" % (
                          inst["code"], inst.get("trigger_order_id") or "pending",
-                         "true" if transaction_registered and
-                         inst.get("l2transaction_subscribed_at") else "false"))
+                         "true" if was_pre_subscribed else "false"))
         if isinstance(order_result, (str, int)) and not isinstance(order_result, bool) and str(order_result).strip() not in ("", "0", "-1"):
             _bind_order_id(inst, order_result)
         if (inst.get("cancel_due") and
@@ -3121,7 +3125,7 @@ def _check_validation(inst, ContextInfo=None):
             not inst.get("cancel_requested")):
         _request_cancel(
             inst, inst.get("cancel_due_reason") or
-            "queue_cancel_ratio_exceeded_50pct", ContextInfo)
+            QUEUE_CANCEL_RATIO_CANCEL_REASON, ContextInfo)
     if (inst.get("cancel_started") and not inst["cancel_confirmed"] and
             inst.get("cancel_attempts", 0) >= CANCEL_MAX_ATTEMPTS and
             not inst.get("cancel_requested")):

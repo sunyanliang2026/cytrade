@@ -270,6 +270,65 @@ class ObservabilityFixesTests(unittest.TestCase):
         self.assertEqual(len(active_lines), 1)
         self.assertIn("fresh_first=waiting:", active_lines[0])
 
+    def test_cancel_ratio_reason_matches_threshold_and_pre_subscribed_flag(self):
+        self.assertEqual(
+            QMT.QUEUE_CANCEL_RATIO_CANCEL_REASON,
+            "queue_cancel_ratio_exceeded_%dpct"
+            % int(round(QMT.QUEUE_CANCEL_RATIO_THRESHOLD * 100.0)),
+        )
+        source_text = SCRIPT.read_text(encoding="gbk")
+        self.assertNotIn("queue_cancel_ratio_exceeded_50pct", source_text)
+
+        def _fake_passorder(*_args, **_kwargs):
+            return 0
+
+        dummy_order = {
+            "order_id": "15524018",
+            "price": 20.82,
+            "volume": 409000,
+            "amount": 8_515_380.0,
+            "direction": "B",
+            "event_raw": _ts_ms(10, 50, 35, 670)[0],
+        }
+        with mock.patch.object(QMT, "ACCOUNT_ID", "TEST_ACC"), \
+             mock.patch.object(QMT, "ENABLE_LIVE_ORDERS", True), \
+             mock.patch.object(QMT, "_C", self.context), \
+             mock.patch.object(QMT, "passorder", _fake_passorder, create=True), \
+             mock.patch.object(QMT, "_queue_capture_start", return_value=False), \
+             mock.patch.object(QMT, "_request_cancel", return_value=None), \
+             mock.patch.object(QMT, "_schedule_order_lookup", return_value=None):
+            # Case 1: SZ stock without pre-subscribed l2transaction -> pre_subscribed=false
+            post_inst = self._make_inst("001257.SZ", "盛龙股份")
+            post_inst["state"] = QMT.STATE_READY
+            post_inst["limit_up"] = 20.82
+            post_inst["plan_amount"] = 20_000.0
+            self.logs.clear()
+            QMT._submit(
+                post_inst, "首封大单",
+                trigger_order_key="k1", trigger_order=dummy_order,
+            )
+            armed_post = [l for l in self.logs if "[L2TRANSACTION_MONITOR_ARMED]" in l]
+            self.assertEqual(len(armed_post), 1)
+            self.assertIn("pre_subscribed=false", armed_post[0])
+
+            # Case 2: SZ stock already pre-subscribed -> pre_subscribed=true
+            pre_inst = self._make_inst("002116.SZ", "中国海诚")
+            pre_inst["state"] = QMT.STATE_READY
+            pre_inst["limit_up"] = 7.35
+            pre_inst["plan_amount"] = 20_000.0
+            pre_inst["sub_ids"] = [2381]
+            pre_inst["sub_periods"] = {2381: "l2transaction"}
+            pre_inst["l2transaction_subscribed_at"] = self.clock - 10.0
+            self.logs.clear()
+            QMT._submit(
+                pre_inst, "首封大单",
+                trigger_order_key="k2",
+                trigger_order=dict(dummy_order, order_id="4093786", price=7.35),
+            )
+            armed_pre = [l for l in self.logs if "[L2TRANSACTION_MONITOR_ARMED]" in l]
+            self.assertEqual(len(armed_pre), 1)
+            self.assertIn("pre_subscribed=true", armed_pre[0])
+
 
 if __name__ == "__main__":
     unittest.main()
